@@ -128,13 +128,24 @@ pub fn show(ui: &mut Ui, view: &View, dragging: &mut bool) -> Option<Event> {
         Shape::mesh(mesh)
     };
 
-    // 2. Subtle warm wash under the combined curve relative to the preamp baseline.
+    // 2. Clip warning: with Auto Preamp off, a response that sums above 0 dB
+    //    clips. Tint the whole region above 0 dB, and more strongly the part
+    //    of the curve that actually overshoots.
     let points = to_points(&curve);
+    let zero_y = y_of(0.0);
+    if !view.workspace.auto_preamp && highest > 0.01 {
+        clipped.rect_filled(Rect::from_min_max(plot.min, pos2(plot.right(), zero_y)), 0.0, theme::CLIP_ZONE);
+        let over: Vec<Pos2> = points.iter().map(|p| pos2(p.x, p.y.min(zero_y))).collect();
+        clipped.add(area_mesh(&over, zero_y, theme::CLIP_FILL));
+        clipped.hline(plot.x_range(), zero_y, Stroke::new(1.0, theme::CLIP_LINE));
+    }
+
+    // 3. Subtle warm wash under the combined curve relative to the preamp baseline.
     if !view.bypass {
         clipped.add(area_mesh(&points, baseline, theme::CURVE_FILL));
     }
 
-    // 3. The selected band's own curve, softly shaded from the preamp baseline.
+    // 4. The selected band's own curve, softly shaded from the preamp baseline.
     if let Some(band) = view.selected.and_then(|i| bands.get(i)) {
         let own: Vec<f64> = freqs.iter().map(|&f| preamp + dsp::band_db(band, f)).collect();
         let own_points = to_points(&own);
@@ -142,7 +153,7 @@ pub fn show(ui: &mut Ui, view: &View, dragging: &mut bool) -> Option<Event> {
         clipped.line(own_points, Stroke::new(1.0, theme::BAND_LINE));
     }
 
-    // 4. The combined, preamp-shifted response. Dimmed and dashed under
+    // 5. The combined, preamp-shifted response. Dimmed and dashed under
     //    bypass, when it is not what you are hearing.
     if view.bypass {
         clipped.extend(Shape::dashed_line(&points, Stroke::new(1.5, theme::CURVE_BYPASSED), 6.0, 5.0));
@@ -150,7 +161,7 @@ pub fn show(ui: &mut Ui, view: &View, dragging: &mut bool) -> Option<Event> {
         clipped.line(points, Stroke::new(2.0, theme::ACCENT));
     }
 
-    // 5. Numbered band markers on the curve. Click nearest to select; never draggable.
+    // 6. Numbered band markers on the curve. Click nearest to select; never draggable.
     let centers: Vec<Pos2> = bands
         .iter()
         .map(|band| pos2(x_of(band.freq), y_of(combined(band.freq)).clamp(plot.top(), plot.bottom())))
@@ -175,7 +186,7 @@ pub fn show(ui: &mut Ui, view: &View, dragging: &mut bool) -> Option<Event> {
         .flatten();
     let mut event = pressed_at.and_then(nearest_marker).map(Event::SelectBand);
 
-    // 6. Markers: hollow rings that punch through the curve; the selected band
+    // 7. Markers: hollow rings that punch through the curve; the selected band
     //    is a solid off-white disc with no outline. Hovered and selected draw last.
     let mut order: Vec<usize> = (0..bands.len()).collect();
     order.sort_by_key(|&i| {
@@ -206,7 +217,7 @@ pub fn show(ui: &mut Ui, view: &View, dragging: &mut bool) -> Option<Event> {
         painter.text(center + vec2(0.0, 0.5), Align2::CENTER_CENTER, (i + 1).to_string(), number_font.clone(), text);
     }
 
-    // 7. The sweep cursor (Hi-Res Gold) over the markers, with its readout pill on top.
+    // 8. The sweep cursor (Hi-Res Gold) over the markers, with its readout pill on top.
     let cursor_x = x_of(view.cursor_hz);
     painter.vline(cursor_x, plot.y_range(), Stroke::new(1.5, theme::CURSOR));
     let readout = format!("{} · {:+.1} dB", format_hz(view.cursor_hz), combined(view.cursor_hz));

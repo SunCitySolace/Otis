@@ -35,6 +35,15 @@ pub const BAND_LINE: Color32 = Color32::from_rgb(0x9a, 0x9a, 0xa4);
 pub const ROW_ALT: Color32 = Color32::from_rgb(0x16, 0x16, 0x19);
 pub const ROW_HOVER: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x23);
 pub const ROW_SELECTED: Color32 = Color32::from_rgb(0x23, 0x23, 0x28);
+/// Recessed module wells (the sweep controls).
+pub const WELL: Color32 = Color32::from_rgb(0x0e, 0x0e, 0x10);
+/// Track of an "On" pill toggle: the LED green, toned down to sit in a table.
+pub const PILL_ON: Color32 = Color32::from_rgb(0x2f, 0xa8, 0x5a);
+/// Faint wash over everything above 0 dB while the response clips.
+pub const CLIP_ZONE: Color32 = Color32::from_rgba_premultiplied(0x0c, 0x03, 0x02, 0x0c);
+/// Stronger fill where the summed curve itself pokes above 0 dB.
+pub const CLIP_FILL: Color32 = Color32::from_rgba_premultiplied(0x5a, 0x16, 0x14, 0x5a);
+pub const CLIP_LINE: Color32 = Color32::from_rgba_premultiplied(0x8c, 0x2a, 0x26, 0x8c);
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);

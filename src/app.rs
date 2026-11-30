@@ -21,8 +21,71 @@ const RESTART_SETTLE: Duration = Duration::from_secs(4);
 const PAUSE_DELAY: Duration = Duration::from_millis(150);
 /// How long transient Apply / Disable confirmation stays visible in the footer.
 const FLASH_DURATION: Duration = Duration::from_secs(3);
-/// The band table can never be dragged so tall that the graph drops below this.
+/// The graph can never be dragged shorter than this…
 const MIN_GRAPH_H: f32 = 220.0;
+/// …nor so tall that the band table drops below this.
+const MIN_BANDS_H: f32 = 110.0;
+
+/// Gap between a numeric field's right edge and its unit (or number).
+const NUM_INSET_PX: f32 = 8.0;
+
+/// "+3.7", "-1.8", "0.0": signed, one decimal, no "-0.0".
+fn format_db(n: f64) -> String {
+    if n.abs() < 0.05 { "0.0".into() } else { format!("{n:+.1}") }
+}
+
+/// A number right-aligned in `rect` in monospace, followed by a muted unit.
+fn paint_number(ui: &Ui, rect: Rect, text: &str, unit: &str) {
+    let painter = ui.painter();
+    let mut right = rect.right() - NUM_INSET_PX;
+    let y = rect.center().y;
+    if !unit.is_empty() {
+        let unit_rect =
+            painter.text(egui::pos2(right, y), egui::Align2::RIGHT_CENTER, unit, egui::FontId::proportional(11.0), theme::TEXT_DIM);
+        right = unit_rect.left() - 4.0;
+    }
+    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+    painter.text(egui::pos2(right, y), egui::Align2::RIGHT_CENTER, text, mono, theme::TEXT);
+}
+
+/// A DragValue whose number reads right-aligned with a muted unit.
+///
+/// DragValue always centres its own text, so while it is not being typed
+/// into it renders empty and the number is painted over it instead.
+fn num_field(
+    ui: &mut Ui,
+    value: &mut f64,
+    size: egui::Vec2,
+    unit: &str,
+    format: fn(f64) -> String,
+    configure: impl FnOnce(DragValue) -> DragValue,
+) -> egui::Response {
+    let (response, typing) = ui
+        .scope(|ui| {
+            ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+            // DragValue takes the next auto id, so this is the id it focuses under.
+            let id = ui.next_auto_id();
+            let typing = ui.is_enabled() && ui.memory(|m| m.has_focus(id));
+            let drag = DragValue::new(value)
+                .min_size(size)
+                .custom_formatter(move |n, _| if typing { format(n) } else { String::new() })
+                // Tolerate a typed unit: keep only the number's characters.
+                .custom_parser(|s| {
+                    s.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')).collect::<String>().parse().ok()
+                });
+            (ui.add(configure(drag)), typing)
+        })
+        .inner;
+    if !typing {
+        paint_number(ui, response.rect, &format(*value), unit);
+    }
+    response
+}
+
+/// The keyboard reference popover; shortcuts stay live while it is open.
+fn shortcuts_popup_id() -> egui::Id {
+    egui::Id::unique("otis-shortcuts")
+}
 
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -83,7 +146,7 @@ struct App {
     selected: Option<usize>,
     cursor_hz: f64,
     cursor_drag: bool,
-    /// Last frame's sweep strip height, used to cap the band table's resize.
+    /// Last frame's sweep strip height, used to bound the graph's resize.
     sweep_h: f32,
     sweep: bool,
     bypass: bool,
@@ -361,7 +424,8 @@ impl App {
 
     fn keyboard(&mut self, ctx: &egui::Context) {
         // Focus guard: typing into a field never triggers single-key shortcuts.
-        if self.modal.is_some() || ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
+        let popup_open = egui::Popup::is_any_open(ctx) && !egui::Popup::is_id_open(ctx, shortcuts_popup_id());
+        if self.modal.is_some() || ctx.egui_wants_keyboard_input() || popup_open {
             return;
         }
         let (keys, mods) = ctx.input(|i| {
@@ -393,6 +457,7 @@ impl App {
                 // Like their buttons, these need a connected output to preview on.
                 Key::Space if self.device_online() => self.sweep = !self.sweep,
                 Key::B if self.device_online() => self.bypass = !self.bypass,
+                Key::A => self.add_band(),
                 Key::Tab => {
                     self.cycle_band(mods.shift);
                     self.drop_focus = true;
@@ -412,7 +477,7 @@ impl App {
                         self.band_key(key, index, gain_step, q_step);
                     } else {
                         match key {
-                            Key::A | Key::Enter => self.add_band(),
+                            Key::Enter => self.add_band(),
                             Key::Escape => self.sweep = false,
                             _ => {}
                         }
@@ -637,32 +702,7 @@ impl App {
             ui.label(RichText::new("Preset").color(theme::TEXT_DIM));
             self.preset_picker(ui);
 
-            let dirty = self.dirty();
-            let save_hint = if dirty { "Save the workspace to the current preset" } else { "No unsaved changes" };
-            if ui.add_enabled(dirty, Button::new("Save")).on_hover_text(save_hint).clicked() {
-                self.save(None);
-            }
-            if ui.button("Save As…").clicked() {
-                let name = self.preset.clone().unwrap_or_default();
-                self.modal = Some(Modal::SaveAs { name, then: None });
-            }
-            let importing = self.import_rx.is_some();
-            let import = ui.add_enabled(!importing, Button::new("Import…")).on_hover_text(
-                "Import an Equalizer APO / AutoEQ preset (.txt). You can also drop a file onto the window.",
-            );
-            if import.clicked() {
-                let (tx, rx) = mpsc::channel();
-                let ctx = ui.ctx().clone();
-                std::thread::spawn(move || {
-                    let picked = rfd::FileDialog::new()
-                        .set_title("Import EQ preset")
-                        .add_filter("Equalizer APO preset", &["txt"])
-                        .pick_file();
-                    let _ = tx.send(picked);
-                    ctx.request_repaint();
-                });
-                self.import_rx = Some(rx);
-            }
+            self.preset_actions(ui);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let conf = store::display(&store::pipewire_conf());
@@ -693,9 +733,51 @@ impl App {
                     self.request_restart(RestartAction::Apply);
                 }
 
-                self.settings_menu(ui);
                 self.crossfeed_menu(ui);
             });
+        });
+    }
+
+    /// Save, with the less frequent Save As / Import tucked into a menu beside it.
+    fn preset_actions(&mut self, ui: &mut Ui) {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let dirty = self.dirty();
+            let save_hint = if dirty { "Save the workspace to the current preset" } else { "No unsaved changes" };
+            if ui.add_enabled(dirty, Button::new("Save")).on_hover_text(save_hint).clicked() {
+                self.save(None);
+            }
+            // Painted: the bundled fonts have no arrow glyphs.
+            let more = ui.add(Button::new("").min_size(egui::vec2(22.0, 0.0))).on_hover_text("More preset actions");
+            let c = more.rect.center();
+            let arrow = vec![egui::pos2(c.x - 4.0, c.y - 2.0), egui::pos2(c.x + 4.0, c.y - 2.0), egui::pos2(c.x, c.y + 3.0)];
+            ui.painter().add(egui::Shape::convex_polygon(arrow, theme::TEXT, egui::Stroke::NONE));
+            let (mut save_as, mut import) = (false, false);
+            egui::Popup::menu(&more).show(|ui| {
+                ui.set_min_width(150.0);
+                save_as = ui.button("Save As…").clicked();
+                import = ui
+                    .add_enabled(self.import_rx.is_none(), Button::new("Import…"))
+                    .on_hover_text("Import an Equalizer APO / AutoEQ preset (.txt). You can also drop a file onto the window.")
+                    .clicked();
+            });
+            if save_as {
+                let name = self.preset.clone().unwrap_or_default();
+                self.modal = Some(Modal::SaveAs { name, then: None });
+            }
+            if import {
+                let (tx, rx) = mpsc::channel();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("Import EQ preset")
+                        .add_filter("Equalizer APO preset", &["txt"])
+                        .pick_file();
+                    let _ = tx.send(picked);
+                    ctx.request_repaint();
+                });
+                self.import_rx = Some(rx);
+            }
         });
     }
 
@@ -767,32 +849,43 @@ impl App {
         }
     }
 
+    /// App-level preferences, rarely touched: a quiet gear in the footer.
     fn settings_menu(&mut self, ui: &mut Ui) {
-        let settings = ui.button("Settings");
-        egui::Popup::menu(&settings).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_min_width(260.0);
-            let mut daemon = self.daemon_enabled;
-            let toggle = ui.checkbox(&mut daemon, "Run hot-swap daemon (otis.service)").on_hover_text(
-                "A background service that re-targets Otis EQ and switches to each device's preset \
-                 when outputs are plugged in or removed. It does no audio processing.",
-            );
-            if toggle.changed() {
-                match system::set_daemon_enabled(daemon) {
-                    Ok(()) => self.daemon_enabled = daemon,
-                    Err(e) => self.modal = Some(Modal::Error(e)),
+        // Painted: the bundled fonts have no gear glyph.
+        let settings = ui.add(Self::footer_icon("")).on_hover_text("Settings");
+        let (c, ink) = (settings.rect.center(), egui::Stroke::new(1.6, theme::TEXT_DIM));
+        ui.painter().circle_stroke(c, 3.4, ink);
+        for tooth in 0..8 {
+            let dir = egui::Vec2::angled(tooth as f32 * std::f32::consts::FRAC_PI_4);
+            ui.painter().line_segment([c + dir * 4.2, c + dir * 6.2], egui::Stroke::new(2.0, theme::TEXT_DIM));
+        }
+        egui::Popup::menu(&settings)
+            .align(egui::RectAlign::TOP_END)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(260.0);
+                let mut daemon = self.daemon_enabled;
+                let toggle = ui.checkbox(&mut daemon, "Run hot-swap daemon (otis.service)").on_hover_text(
+                    "A background service that re-targets Otis EQ and switches to each device's preset \
+                     when outputs are plugged in or removed. It does no audio processing.",
+                );
+                if toggle.changed() {
+                    match system::set_daemon_enabled(daemon) {
+                        Ok(()) => self.daemon_enabled = daemon,
+                        Err(e) => self.modal = Some(Modal::Error(e)),
+                    }
                 }
-            }
-            if ui.checkbox(&mut self.config.tray, "Show tray icon while the daemon runs").changed() {
-                let _ = self.config.save();
-                system::reload_daemon();
-            }
-            ui.separator();
-            let reset = ui.add_enabled(self.config.skip_restart_warning, Button::new("Reset dismissed warnings"));
-            if reset.clicked() {
-                self.config.skip_restart_warning = false;
-                let _ = self.config.save();
-            }
-        });
+                if ui.checkbox(&mut self.config.tray, "Show tray icon while the daemon runs").changed() {
+                    let _ = self.config.save();
+                    system::reload_daemon();
+                }
+                ui.separator();
+                let reset = ui.add_enabled(self.config.skip_restart_warning, Button::new("Reset dismissed warnings"));
+                if reset.clicked() {
+                    self.config.skip_restart_warning = false;
+                    let _ = self.config.save();
+                }
+            });
     }
 
     /// A small status LED in a button's top-right corner.
@@ -890,21 +983,29 @@ impl App {
     // --- Zone 3: sweep & preview strip ------------------------------------------
 
     fn sweep_strip(&mut self, ui: &mut Ui) {
-        egui::Frame::new()
-            .fill(theme::ROW_ALT)
-            .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Left: the sweep preview. Nothing here touches system audio;
-                    // it only drives Otis's own test tone.
-                    self.sweep_group(ui);
+        ui.horizontal(|ui| {
+            // Left: the sweep preview, recessed into one module. Nothing here
+            // touches system audio; it only drives Otis's own test tone.
+            egui::Frame::new()
+                .fill(theme::WELL)
+                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| ui.horizontal(|ui| self.sweep_group(ui)));
 
-                    // Right: the EQ itself.
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.eq_group(ui));
-                });
+            // Right: growing the band list.
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_add = self.workspace.bands.len() < MAX_BANDS;
+                let hint = if can_add { "Add a peaking band at the cursor frequency (A)" } else { "Band limit reached" };
+                let add = ui
+                    .add_enabled(can_add, Button::new("+  Add Band").min_size(egui::vec2(0.0, 26.0)))
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text(hint);
+                if add.clicked() {
+                    self.add_band();
+                }
             });
+        });
     }
 
     fn sweep_group(&mut self, ui: &mut Ui) {
@@ -925,6 +1026,11 @@ impl App {
         }
         if sweep_resp.clicked() {
             self.sweep = !self.sweep;
+        }
+        // The rest stays usable while stopped (the Hz box moves the cursor,
+        // Bypass switches the graph) but steps back so it does not draw the eye.
+        if !self.sweep {
+            ui.multiply_opacity(0.45);
         }
         ui.label(RichText::new("Level").color(theme::TEXT_DIM));
         ui.add(
@@ -976,18 +1082,21 @@ impl App {
         }
     }
 
-    /// Laid out right to left.
-    fn eq_group(&mut self, ui: &mut Ui) {
-        let can_add = self.workspace.bands.len() < MAX_BANDS;
-        let add = ui.add_enabled(can_add, Button::new("+ Add Band").min_size(egui::vec2(0.0, 26.0)));
-        if add.on_hover_text("Add a peaking band at the cursor frequency (A)").clicked() {
-            self.add_band();
-        }
-        ui.separator();
-
+    /// Preamp: set once per preset, so it lives in the footer.
+    fn preamp_group(&mut self, ui: &mut Ui) {
         let preamp = self.workspace.preamp_db();
+        ui.label(RichText::new("Preamp").size(11.0).color(theme::TEXT_DIM));
+        let size = egui::vec2(80.0, 20.0);
+        if self.workspace.auto_preamp {
+            // Read-only: a recessed well instead of a draggable field.
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect(rect, 5.0, theme::WELL, egui::Stroke::new(1.0, theme::HAIRLINE), egui::StrokeKind::Inside);
+            paint_number(ui, rect, &format_db(preamp), "dB");
+        } else {
+            num_field(ui, &mut self.workspace.manual_preamp, size, "dB", format_db, |d| d.range(-30.0..=30.0).speed(0.1));
+        }
         let mut auto = self.workspace.auto_preamp;
-        let toggle = ui.checkbox(&mut auto, "Auto").on_hover_text(
+        let toggle = ui.checkbox(&mut auto, RichText::new("Auto").size(11.0)).on_hover_text(
             "Auto-Preamp: lower the level by the true peak of the combined response (plus 0.2 dB) so boosts never clip.",
         );
         if toggle.changed() {
@@ -995,57 +1104,46 @@ impl App {
             self.workspace.manual_preamp = preamp;
             self.workspace.auto_preamp = auto;
         }
-        if self.workspace.auto_preamp {
-            egui::Frame::new()
-                .fill(theme::GRAPH_BG)
-                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
-                .corner_radius(egui::CornerRadius::same(5))
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(format!("{preamp:.1} dB")).monospace().size(12.0));
-                });
-        } else {
-            ui.scope(|ui| {
-                ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
-                ui.add_sized(
-                    egui::vec2(76.0, 24.0),
-                    DragValue::new(&mut self.workspace.manual_preamp)
-                        .range(-30.0..=30.0)
-                        .speed(0.1)
-                        .fixed_decimals(1)
-                        .suffix(" dB"),
-                );
-            });
-        }
-        ui.label(RichText::new("Preamp").color(theme::TEXT_DIM));
     }
 
     // --- Zone 4: band table -------------------------------------------------------
 
-    fn band_table(&mut self, ui: &mut Ui) {
-        if self.workspace.bands.is_empty() {
-            ui.add_space(18.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No bands yet").color(theme::TEXT_DIM));
-                ui.label(
-                    RichText::new("Sweep to a problem frequency, then press A to add a band there.").color(theme::TEXT_DIM),
-                );
-            });
-            return;
+    /// A compact on/off pill, the audio-software take on a checkbox.
+    fn pill_toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
+        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(30.0, 16.0), Sense::click());
+        if response.clicked() {
+            *on = !*on;
+            response.mark_changed();
         }
+        let t = ui.ctx().animate_bool_responsive(response.id, *on);
+        let track = theme::SURFACE_ACTIVE.lerp_to_gamma(theme::PILL_ON, t);
+        let edge = if response.hovered() { theme::ZERO_LINE } else { theme::HAIRLINE };
+        let radius = rect.height() / 2.0;
+        ui.painter().rect(rect, radius, track, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
+        let knob = theme::TEXT_DIM.lerp_to_gamma(theme::TEXT, t);
+        ui.painter().circle_filled(egui::pos2(knob_x, rect.center().y), radius - 3.0, knob);
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
 
+    fn band_table(&mut self, ui: &mut Ui) {
         let mut select = None;
         let mut delete = None;
 
-        // Fixed-width columns so values line up the same at any window width;
-        // the slack goes before the delete column, which pins to the right edge.
+        // #, On and the delete column are fixed; Type, Freq, Gain and Q share
+        // the rest in proportion, so the table always spans the window.
         const ROW_H: f32 = 30.0;
-        const WIDTHS: [f32; 6] = [34.0, 40.0, 148.0, 128.0, 104.0, 92.0];
+        const INDEX_W: f32 = 34.0;
+        const TOGGLE_W: f32 = 52.0;
         const DELETE_W: f32 = 40.0;
+        const FLEX: [f32; 4] = [0.22, 0.30, 0.26, 0.22];
         const PAD: f32 = 7.0;
+        const NUM_INSET: f32 = NUM_INSET_PX;
         let columns = |row: Rect| -> [Rect; 7] {
+            let flex_w = (row.width() - INDEX_W - TOGGLE_W - DELETE_W).max(0.0);
+            let widths = [INDEX_W, TOGGLE_W, FLEX[0] * flex_w, FLEX[1] * flex_w, FLEX[2] * flex_w, FLEX[3] * flex_w];
             let mut x = row.left();
-            let fixed = WIDTHS.map(|w| {
+            let fixed = widths.map(|w| {
                 let rect = Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(w, row.height()));
                 x += w;
                 rect.shrink2(egui::vec2(PAD, 0.0))
@@ -1053,39 +1151,45 @@ impl App {
             let delete = Rect::from_min_max(egui::pos2(row.right() - DELETE_W, row.top()), row.max);
             std::array::from_fn(|i| fixed.get(i).copied().unwrap_or(delete))
         };
-        // Index, toggle and the numeric fields are centred; Type reads left-aligned.
-        let centered = |col: usize| col != 2;
+        // Type reads left-aligned, the numbers right-aligned, the rest centred.
+        let align_of = |col: usize| match col {
+            2 => Align::Min,
+            3..=5 => Align::Max,
+            _ => Align::Center,
+        };
         let cell = |ui: &mut Ui, rect: Rect, col: usize, salt: (usize, usize)| {
-            let mut layout = Layout::left_to_right(Align::Center);
-            if centered(col) {
-                layout = layout.with_main_align(Align::Center);
-            }
+            let layout = Layout::left_to_right(Align::Center).with_main_align(align_of(col));
             ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout).id_salt(salt))
         };
 
-        let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
+        let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
         let cols = columns(header);
         let header_font = egui::FontId::proportional(11.0);
-        for (col, title) in [(0, "#"), (1, "On"), (2, "Type"), (4, "Gain (dB)"), (5, "Q")] {
+        let header_text = |ui: &Ui, col: usize, title: &str, color: Color32| -> Rect {
             let rect = cols[col];
-            let (pos, align) = if centered(col) {
-                (rect.center(), egui::Align2::CENTER_CENTER)
-            } else {
-                (rect.left_center(), egui::Align2::LEFT_CENTER)
+            let galley = ui.painter().layout_no_wrap(title.into(), header_font.clone(), color);
+            let size = galley.size();
+            let x = match align_of(col) {
+                Align::Min => rect.left(),
+                // Numeric headers end where the numbers' units do.
+                Align::Max => rect.right() - NUM_INSET - size.x,
+                Align::Center => rect.center().x - size.x / 2.0,
             };
-            ui.painter().text(pos, align, title, header_font.clone(), theme::TEXT_DIM);
+            let text_rect = Rect::from_min_size(egui::pos2(x, rect.center().y - size.y / 2.0), size);
+            ui.painter().galley(text_rect.min, galley, color);
+            text_rect
+        };
+        for (col, title) in [(0, "#"), (1, "On"), (2, "Type"), (4, "Gain"), (5, "Q")] {
+            header_text(ui, col, title, theme::TEXT_DIM);
         }
-        // The frequency header doubles as the sort control.
+        // The frequency header doubles as the sort control; its glyph sits left
+        // of the right-aligned title.
         let sort_resp = ui
             .interact(cols[3], ui.scope_id().with("sort-by-freq"), Sense::click())
             .on_hover_text("Sort bands by frequency")
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let sort_color = if sort_resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
-        let galley = ui.painter().layout_no_wrap("Frequency (Hz)".into(), header_font, sort_color);
-        let glyph_w = 9.0;
-        let text_pos = cols[3].center() - egui::vec2((galley.size().x + glyph_w) / 2.0, galley.size().y / 2.0);
-        let glyph_x = text_pos.x + galley.size().x + 5.0;
-        ui.painter().galley(text_pos, galley, sort_color);
+        let glyph_x = header_text(ui, 3, "Freq", sort_color).left() - 8.0;
         let mid = cols[3].center().y;
         for dir in [-1.0f32, 1.0] {
             let tip = egui::pos2(glyph_x, mid + dir * 5.0);
@@ -1098,6 +1202,17 @@ impl App {
         }
         let sort = sort_resp.clicked();
         ui.painter().hline(header.x_range(), header.bottom(), egui::Stroke::new(1.0, theme::HAIRLINE));
+
+        if self.workspace.bands.is_empty() {
+            ui.add_space(18.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("No bands yet").color(theme::TEXT_DIM));
+                ui.label(
+                    RichText::new("Sweep to a problem frequency, then press A to add a band there.").color(theme::TEXT_DIM),
+                );
+            });
+            return;
+        }
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(3.0);
@@ -1122,27 +1237,24 @@ impl App {
                     select = Some(i);
                 }
                 let cols = columns(row);
-                // A disabled band stays editable but reads as inactive.
+                // A disabled band stays editable, but the whole row reads as
+                // inactive; only its pill stays at full strength.
                 let opacity = if band.enabled { 1.0 } else { 0.4 };
                 let mut edited = false;
 
-                let number_color = match (is_selected, band.enabled) {
-                    (true, _) => theme::TEXT,
-                    (false, true) => theme::TEXT_DIM,
-                    (false, false) => theme::CURVE_BYPASSED,
-                };
+                let number_color = if is_selected { theme::TEXT } else { theme::TEXT_DIM };
                 ui.painter().text(
                     cols[0].center(),
                     egui::Align2::CENTER_CENTER,
                     (i + 1).to_string(),
                     egui::FontId::monospace(12.0),
-                    number_color,
+                    number_color.gamma_multiply(opacity),
                 );
 
-                let mut c = cell(ui, cols[1], 1, (i, 1));
-                c.spacing_mut().item_spacing.x = 0.0;
-                c.spacing_mut().icon_spacing = 0.0;
-                c.checkbox(&mut band.enabled, "").on_hover_text("Enable or disable this band");
+                // Centred on an exact rect: a left-to-right cell would pin it left.
+                let pill = Rect::from_center_size(cols[1].center(), egui::vec2(30.0, 16.0));
+                let mut c = cell(ui, pill, 1, (i, 1));
+                Self::pill_toggle(&mut c, &mut band.enabled).on_hover_text("Enable or disable this band (M)");
 
                 let mut c = cell(ui, cols[2], 2, (i, 2));
                 c.multiply_opacity(opacity);
@@ -1152,53 +1264,47 @@ impl App {
                     }
                 });
 
-                let field = |c: &Ui| egui::vec2(c.available_width(), 22.0);
+                let field = |col: usize| egui::vec2(cols[col].width(), 22.0);
                 let mut c = cell(ui, cols[3], 3, (i, 3));
                 c.multiply_opacity(opacity);
-                c.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
                 let speed = band.freq * 0.004;
-                let freq = DragValue::new(&mut band.freq)
-                    .range(FREQ_MIN..=FREQ_MAX)
-                    .speed(speed)
-                    .custom_formatter(|n, _| preset::num(n, 1));
-                edited |= c.add_sized(field(&c), freq).changed();
+                let freq = num_field(&mut c, &mut band.freq, field(3), "Hz", |n| format!("{n:.1}"), |d| {
+                    d.range(FREQ_MIN..=FREQ_MAX).speed(speed)
+                });
+                edited |= freq.changed();
 
                 let mut c = cell(ui, cols[4], 4, (i, 4));
                 c.multiply_opacity(opacity);
-                c.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
                 let has_gain = band.kind.has_gain();
-                let gain = DragValue::new(&mut band.gain)
-                    .range(-30.0..=30.0)
-                    .speed(0.05)
-                    .custom_formatter(|n, _| {
-                        if n > 0.05 {
-                            format!("+{n:.1}")
-                        } else if n < -0.05 {
-                            format!("{n:.1}")
-                        } else {
-                            "0.0".into()
-                        }
-                    });
-                edited |= c.add_enabled_ui(has_gain, |c| c.add_sized(field(c), gain).changed()).inner;
+                edited |= c
+                    .add_enabled_ui(has_gain, |c| {
+                        num_field(c, &mut band.gain, field(4), "dB", format_db, |d| d.range(-30.0..=30.0).speed(0.05))
+                    })
+                    .inner
+                    .changed();
 
                 let mut c = cell(ui, cols[5], 5, (i, 5));
                 c.multiply_opacity(opacity);
-                c.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
-                let q = DragValue::new(&mut band.q).range(Q_MIN..=Q_MAX).speed(0.01).fixed_decimals(2);
-                edited |= c.add_sized(field(&c), q).changed();
+                let q = num_field(&mut c, &mut band.q, field(5), "", |n| format!("{n:.2}"), |d| d.range(Q_MIN..=Q_MAX).speed(0.01));
+                edited |= q.changed();
 
-                // Delete stays quiet until the row is in play.
-                let mut c = cell(ui, cols[6], 6, (i, 6));
-                let (del_rect, del_resp) = c.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::click());
-                let del_color = if del_resp.hovered() {
-                    theme::DANGER
-                } else if row_hovered || is_selected {
-                    theme::TEXT_DIM
-                } else {
-                    theme::ZERO_LINE
+                // Delete is always there but muted like the row numbers; it
+                // brightens with the row and turns soft red under the pointer.
+                // Centred in the visible gap between the Q field and the row's
+                // edge, and drawn as two strokes so no font metrics push it off.
+                let gap_center = egui::pos2((cols[5].right() + row.right()) / 2.0, row.center().y);
+                let del_rect = Rect::from_center_size(gap_center, egui::vec2(22.0, 22.0));
+                let del_resp = ui.interact(del_rect, ui.scope_id().with(("delete", i)), Sense::click());
+                let del_color = match (del_resp.hovered(), row_hovered) {
+                    (true, _) => theme::DANGER,
+                    (false, true) => theme::TEXT_DIM.lerp_to_gamma(theme::TEXT, 0.45),
+                    (false, false) => theme::TEXT_DIM,
                 };
-                c.painter().text(del_rect.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(16.0), del_color);
-                if del_resp.on_hover_text("Delete band").clicked() {
+                let (mid, arm) = (del_rect.center(), 3.5);
+                let stroke = egui::Stroke::new(1.5, del_color);
+                ui.painter().line_segment([mid - egui::vec2(arm, arm), mid + egui::vec2(arm, arm)], stroke);
+                ui.painter().line_segment([mid + egui::vec2(-arm, arm), mid + egui::vec2(arm, -arm)], stroke);
+                if del_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Delete band (D)").clicked() {
                     delete = Some(i);
                 }
 
@@ -1219,49 +1325,23 @@ impl App {
         }
     }
 
-    // --- Footer: context-sensitive shortcut keycaps & transient feedback --------
+    // --- Footer: preamp, transient feedback, shortcut reference -----------------
 
     fn footer_bar(&mut self, ui: &mut Ui) {
-        let hint = |ui: &mut Ui, key: &str, desc: &str| {
-            egui::Frame::new()
-                .fill(theme::SURFACE)
-                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(5, 1))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(key).monospace().size(10.5).color(theme::TEXT));
-                });
-            ui.label(RichText::new(desc).size(11.0).color(theme::TEXT_DIM));
-            ui.add_space(4.0);
-        };
-
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            match self.selected {
-                Some(i) => {
-                    ui.label(RichText::new(format!("Band {}", i + 1)).strong().size(11.0).color(theme::ACCENT));
-                    ui.add_space(4.0);
-                    hint(ui, "h/l", "Freq");
-                    hint(ui, "j/k", "Gain");
-                    hint(ui, "[/]", "Q");
-                    hint(ui, "m", "Mute");
-                    hint(ui, "d", "Delete");
-                    hint(ui, "Esc", "Free sweep");
-                    hint(ui, "Space", "Sweep");
-                    hint(ui, "b", "Bypass sweep");
-                    hint(ui, "Shift/Alt", "Coarse/Fine");
-                }
-                None => {
-                    hint(ui, "h/l", "Sweep");
-                    hint(ui, "a", "Add band");
-                    hint(ui, "Space", "Play/Stop");
-                    hint(ui, "b", "Bypass sweep");
-                    hint(ui, "1-9 / Tab", "Select band");
-                    hint(ui, "Shift/Alt", "Coarse/Fine");
-                }
-            }
+            ui.spacing_mut().item_spacing.x = 6.0;
+            self.preamp_group(ui);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Right to left: the gear sits in the corner, help beside it.
+                self.settings_menu(ui);
+                let help = ui.add(Self::footer_icon("?")).on_hover_text("Keyboard shortcuts");
+                egui::Popup::menu(&help)
+                    .id(shortcuts_popup_id())
+                    .align(egui::RectAlign::TOP_END)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(Self::shortcuts);
+
                 if self.restart_rx.is_some() {
                     ui.label(RichText::new("Restarting PipeWire…").size(11.0).color(theme::TEXT_DIM));
                 } else if let Some((msg, at)) = self.flash {
@@ -1274,6 +1354,132 @@ impl App {
                 }
             });
         });
+    }
+
+    /// A small, low-contrast footer button for the rarely used popovers.
+    fn footer_icon(glyph: &str) -> Button<'_> {
+        Button::new(RichText::new(glyph).size(11.0).color(theme::TEXT_DIM)).min_size(egui::vec2(22.0, 20.0))
+    }
+
+    /// The keyboard reference, in a popover so it never crowds the footer.
+    /// Shortcuts stay live while it is open, so keys can be tried out.
+    fn shortcuts(ui: &mut Ui) {
+        // Each row: what it does, then its keys. Alternatives are separated by
+        // "/", keys pressed together by "+".
+        type Row = (&'static str, &'static [&'static [&'static str]]);
+        const SWEEP: &[Row] = &[
+            ("Play / stop", &[&["Space"]]),
+            ("Move cursor down / up", &[&["h"], &["l"]]),
+            ("Bypass EQ in preview", &[&["b"]]),
+        ];
+        const BANDS: &[Row] = &[
+            ("Add band at cursor", &[&["a"]]),
+            ("Select band", &[&["1–9"]]),
+            ("Next band", &[&["Tab"]]),
+            ("Previous band", &[&["Shift", "Tab"]]),
+        ];
+        const HISTORY: &[Row] = &[("Undo", &[&["Ctrl", "Z"]]), ("Redo", &[&["Ctrl", "Shift", "Z"]])];
+        const BAND: &[Row] = &[
+            ("Frequency down / up", &[&["h"], &["l"]]),
+            ("Gain down / up", &[&["j"], &["k"]]),
+            ("Q wider / narrower", &[&["["], &["]"]]),
+            ("Mute / unmute", &[&["m"]]),
+            ("Delete band", &[&["d"], &["Del"]]),
+            ("Deselect", &[&["Esc"]]),
+        ];
+        const STEPS: &[Row] = &[("Coarse steps", &[&["Shift"]]), ("Fine steps", &[&["Alt"]])];
+        const COL_W: f32 = 250.0;
+
+        // Painted at an exact size: the menu's justified layout would
+        // otherwise stretch a framed label across the whole row.
+        let keycap = |ui: &mut Ui, key: &str| {
+            let galley = ui.painter().layout_no_wrap(key.into(), egui::FontId::monospace(11.0), theme::TEXT);
+            let size = egui::vec2((galley.size().x + 10.0).max(20.0), 18.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect(rect, 4.0, theme::SURFACE_ACTIVE, egui::Stroke::new(1.0, theme::ZERO_LINE), egui::StrokeKind::Inside);
+            ui.painter().galley(rect.center() - galley.size() / 2.0, galley, theme::TEXT);
+        };
+        let joiner = |ui: &mut Ui, text: &str| {
+            let galley = ui.painter().layout_no_wrap(text.into(), egui::FontId::proportional(10.5), theme::TEXT_DIM);
+            let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+            ui.painter().galley(rect.min, galley, theme::TEXT_DIM);
+        };
+        let rows = |ui: &mut Ui, rows: &[Row]| {
+            for &(desc, keys) in rows {
+                let layout = Layout::left_to_right(Align::Center);
+                ui.allocate_ui_with_layout(egui::vec2(COL_W, 22.0), layout, |ui| {
+                    ui.set_width(COL_W);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.label(RichText::new(desc).size(11.5).color(theme::TEXT_DIM));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        // Right to left, so everything goes in reverse.
+                        for (n, combo) in keys.iter().rev().enumerate() {
+                            if n > 0 {
+                                joiner(ui, "/");
+                            }
+                            for (m, key) in combo.iter().rev().enumerate() {
+                                if m > 0 {
+                                    joiner(ui, "+");
+                                }
+                                keycap(ui, key);
+                            }
+                        }
+                    });
+                });
+            }
+        };
+        let heading = |ui: &mut Ui, title: &str| {
+            ui.add_space(4.0);
+            ui.label(RichText::new(title).size(12.5).strong().color(theme::TEXT));
+            let y = ui.cursor().top();
+            ui.painter().hline(ui.min_rect().left()..=ui.min_rect().left() + COL_W, y, egui::Stroke::new(1.0, theme::HAIRLINE));
+            ui.add_space(4.0);
+        };
+
+        let columns: [&[(&str, &[Row])]; 2] = [
+            &[("Sweep", SWEEP), ("Bands", BANDS), ("History", HISTORY)],
+            &[("Selected band", BAND), ("Step size (hold while adjusting)", STEPS)],
+        ];
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(28.0, 2.0);
+            for sections in columns {
+                ui.vertical(|ui| {
+                    for (n, &(title, section)) in sections.iter().enumerate() {
+                        if n > 0 {
+                            ui.add_space(8.0);
+                        }
+                        heading(ui, title);
+                        rows(ui, section);
+                    }
+                });
+            }
+        });
+    }
+
+    // --- Zone 2: response graph ---------------------------------------------------
+
+    fn graph_view(&mut self, ui: &mut Ui) {
+        egui::Frame::new()
+            .fill(theme::GRAPH_BG)
+            .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
+            .corner_radius(egui::CornerRadius::same(6))
+            .show(ui, |ui| {
+                let view = graph::View {
+                    workspace: &self.workspace,
+                    selected: self.selected,
+                    cursor_hz: self.cursor_hz,
+                    bypass: self.bypass,
+                };
+                match graph::show(ui, &view, &mut self.cursor_drag) {
+                    Some(graph::Event::SelectBand(i)) => self.select(i),
+                    Some(graph::Event::MoveCursor(freq)) => {
+                        self.selected = None;
+                        self.cursor_hz = freq;
+                    }
+                    None => {}
+                }
+            });
     }
 
     // --- Dialogs ----------------------------------------------------------------
@@ -1393,46 +1599,32 @@ impl eframe::App for App {
         egui::Panel::bottom("footer").frame(footer_frame).show_separator_line(true).show(ui, |ui| {
             self.footer_bar(ui);
         });
-        // Whatever the sweep strip and graph need is off-limits to the band table.
-        let bands_max = (ui.available_height() - self.sweep_h - MIN_GRAPH_H).max(110.0);
-        egui::Panel::bottom("bands")
-            .frame(frame.inner_margin(egui::Margin { left: 12, top: 4, right: 12, bottom: 8 }))
+        // Graph and sweep strip share one resizable panel whose handle sits
+        // just above the band table. The band table is the central panel, so
+        // it alone absorbs window resizes, and its content never feeds back
+        // into the graph's size (panels persist the size of their content).
+        let graph_max = (ui.available_height() - MIN_BANDS_H).max(MIN_GRAPH_H + self.sweep_h);
+        egui::Panel::top("graph")
+            .frame(egui::Frame::new())
             .resizable(true)
-            .default_size(220.0)
-            .size_range(110.0..=bands_max)
+            .default_size(420.0)
+            .size_range((MIN_GRAPH_H + self.sweep_h)..=graph_max)
             .show_separator_line(false)
             .show(ui, |ui| {
-                self.band_table(ui);
-            });
-        self.sweep_h = egui::Panel::bottom("sweep")
-            .frame(frame.inner_margin(egui::Margin { left: 12, top: 8, right: 12, bottom: 4 }))
-            .show_separator_line(false)
-            .show(ui, |ui| self.sweep_strip(ui))
-            .response
-            .rect
-            .height();
-        egui::CentralPanel::default().frame(frame.inner_margin(egui::Margin::symmetric(12, 0))).show(ui, |ui| {
-            egui::Frame::new()
-                .fill(theme::GRAPH_BG)
-                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
-                .corner_radius(egui::CornerRadius::same(6))
-                .show(ui, |ui| {
-                    let view = graph::View {
-                        workspace: &self.workspace,
-                        selected: self.selected,
-                        cursor_hz: self.cursor_hz,
-                        bypass: self.bypass,
-                    };
-                    match graph::show(ui, &view, &mut self.cursor_drag) {
-                        Some(graph::Event::SelectBand(i)) => self.select(i),
-                        Some(graph::Event::MoveCursor(freq)) => {
-                            self.selected = None;
-                            self.cursor_hz = freq;
-                        }
-                        None => {}
-                    }
+                self.sweep_h = egui::Panel::bottom("sweep")
+                    .frame(frame.inner_margin(egui::Margin { left: 12, top: 8, right: 12, bottom: 4 }))
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.sweep_strip(ui))
+                    .response
+                    .rect
+                    .height();
+                egui::CentralPanel::default().frame(frame.inner_margin(egui::Margin::symmetric(12, 0))).show(ui, |ui| {
+                    self.graph_view(ui);
                 });
-        });
+            });
+        egui::CentralPanel::default()
+            .frame(frame.inner_margin(egui::Margin { left: 12, top: 4, right: 12, bottom: 8 }))
+            .show(ui, |ui| self.band_table(ui));
 
         self.show_modal(&ctx);
         self.track_history(&ctx);
