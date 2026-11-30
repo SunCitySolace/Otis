@@ -83,5 +83,7 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.item_spacing = vec2(8.0, 6.0);
         style.spacing.button_padding = vec2(9.0, 4.0);
         style.spacing.interact_size.y = 24.0;
+        // Tooltips carry explanations; keep their lines a comfortable length.
+        style.spacing.tooltip_width = 380.0;
     });
 }
