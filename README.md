@@ -41,7 +41,7 @@ you chose, so headphone EQ never leaks onto your speakers.
 
 ## Features
 
-- Up to 63 bands: peak, shelf, low/high pass
+- Up to 32 bands: peak, shelf, low/high pass
 - Auto preamp to keep the curve below 0 dBFS
 - Optional crossfeed
 - Keyboard-first: `h` `j` `k` `l` to move and adjust, `a` to add a band,

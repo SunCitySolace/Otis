@@ -29,6 +29,14 @@ pub fn serialize(ws: &Workspace) -> String {
 /// Parse a preset. Lenient by design: unknown lines and filter types are
 /// skipped so files from AutoEQ, Oratory1990 and Squiglink import cleanly.
 pub fn parse(text: &str) -> Workspace {
+    let mut ws = parse_raw(text);
+    ws.normalize();
+    ws
+}
+
+/// [`parse`] without normalising, so every filter in the file is kept,
+/// even past the band limit.
+pub fn parse_raw(text: &str) -> Workspace {
     let mut ws = Workspace::default();
     let mut has_header = false;
     let mut has_preamp = false;
@@ -65,7 +73,6 @@ pub fn parse(text: &str) -> Workspace {
     if ws.auto_preamp {
         ws.manual_preamp = 0.0;
     }
-    ws.normalize();
     ws
 }
 
@@ -136,5 +143,12 @@ mod tests {
         assert!(text.contains("Filter 2: OFF HP Fc 30 Hz Q 1.41"));
         assert_eq!(parse(&text), ws);
         assert_eq!(serialize(&parse(&text)), text);
+    }
+
+    #[test]
+    fn caps_band_count() {
+        let text: String = (1..=40).map(|n| format!("Filter {n}: ON PK Fc {} Hz Gain 1 dB Q 1\n", 100 * n)).collect();
+        assert_eq!(parse_raw(&text).bands.len(), 40);
+        assert_eq!(parse(&text).bands.len(), crate::model::MAX_BANDS);
     }
 }

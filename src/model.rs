@@ -1,7 +1,8 @@
 //! Core data model: bands, crossfeed and the tuning workspace.
 
-/// PipeWire's `param_eq` holds 64 biquads per channel; one is the preamp.
-pub const MAX_BANDS: usize = 63;
+/// Bands are numbered 1–32: a fixed cap, well within the 63 biquads
+/// PipeWire's `param_eq` leaves after the preamp.
+pub const MAX_BANDS: usize = 32;
 
 pub const FREQ_MIN: f64 = 20.0;
 pub const FREQ_MAX: f64 = 20_000.0;

@@ -8,6 +8,7 @@ use crate::pwconf::{self, SINK_NAME};
 use crate::store::{self, Config, Devices, State};
 use crate::{preset, system, theme};
 use eframe::egui::{self, Align, Button, Color32, ComboBox, DragValue, Key, Layout, Rect, RichText, Sense, Ui};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -80,6 +81,85 @@ fn num_field(
         paint_number(ui, response.rect, &format(*value), unit);
     }
     response
+}
+
+/// How one mouse-wheel notch changes a field.
+#[derive(Clone, Copy)]
+enum Wheel {
+    /// Add `step` per notch, then round to `precision` (the field's display
+    /// precision), so values never drift but big steps keep their offset.
+    Linear { step: f64, precision: f64 },
+    /// Multiply by this ratio per notch, so every part of a log scale moves
+    /// at the same perceived speed; rounded to 0.1.
+    Ratio(f64),
+}
+
+impl Wheel {
+    /// Frequency: 1% a notch, ~10% with Shift, ~0.2% with Alt (as the keys).
+    const FREQ: [Wheel; 3] = [Wheel::Ratio(1.01), Wheel::Ratio(1.10), Wheel::Ratio(1.002)];
+    /// Gain: 0.1 dB a notch, 1 dB with Shift. Already at display precision,
+    /// so Alt keeps the normal step.
+    const GAIN: [Wheel; 3] = [Wheel::gain(0.1), Wheel::gain(1.0), Wheel::gain(0.1)];
+    /// Q: 0.5 a notch, 2 with Shift, 0.01 with Alt.
+    const Q: [Wheel; 3] = [Wheel::q(0.5), Wheel::q(2.0), Wheel::q(0.01)];
+
+    const fn gain(step: f64) -> Wheel {
+        Wheel::Linear { step, precision: 0.1 }
+    }
+
+    const fn q(step: f64) -> Wheel {
+        Wheel::Linear { step, precision: 0.01 }
+    }
+
+    fn apply(self, value: f64, notches: f64) -> f64 {
+        match self {
+            Wheel::Linear { step, precision } => ((value + notches * step) / precision).round() * precision,
+            Wheel::Ratio(ratio) => (value * ratio.powf(notches) * 10.0).round() / 10.0,
+        }
+    }
+}
+
+/// Adjust `value` with the mouse wheel while `response` is hovered: wheel up
+/// (or right) raises it, Shift takes coarse steps and Alt fine ones, like the
+/// keyboard. Over the field the wheel adjusts it instead of scrolling the table.
+fn wheel_adjust(ui: &Ui, response: &mut egui::Response, value: &mut f64, steps: [Wheel; 3], range: RangeInclusive<f64>) {
+    if !response.hovered() || !ui.is_enabled() {
+        return;
+    }
+    // Trackpads report points, not notches: accumulate until a notch's worth.
+    const POINTS_PER_NOTCH: f32 = 50.0;
+    let (notches, mods) = ui.input_mut(|i| {
+        let mut lines = 0.0;
+        for event in &i.events {
+            if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                // Shift+wheel arrives as horizontal scrolling on some systems.
+                let d = if delta.y != 0.0 { delta.y } else { delta.x };
+                lines += match unit {
+                    egui::MouseWheelUnit::Point => d / POINTS_PER_NOTCH,
+                    egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => d,
+                };
+            }
+        }
+        i.smooth_scroll_delta = egui::Vec2::ZERO;
+        (lines, i.modifiers)
+    });
+    let id = response.id.with("wheel");
+    let whole = ui.data_mut(|d| {
+        let acc = d.get_temp_mut_or_default::<f32>(id);
+        *acc += notches;
+        let whole = acc.trunc();
+        *acc -= whole;
+        whole
+    });
+    if whole == 0.0 {
+        return;
+    }
+    let step = steps[if mods.shift { 1 } else if mods.alt { 2 } else { 0 }];
+    let next = step.apply(*value, whole as f64).clamp(*range.start(), *range.end());
+    if next != *value {
+        *value = next;
+        response.mark_changed();
+    }
 }
 
 /// A tooltip: bold title, its shortcut key (if any), and one dim line.
@@ -161,7 +241,9 @@ struct App {
 
     selected: Option<usize>,
     cursor_hz: f64,
-    cursor_drag: bool,
+    plot: graph::State,
+    /// The band row under the pointer last frame, echoed on the graph.
+    hovered_row: Option<usize>,
     /// Last frame's sweep strip height, used to bound the graph's resize.
     sweep_h: f32,
     sweep: bool,
@@ -210,7 +292,8 @@ impl App {
             saved: String::new(),
             selected: None,
             cursor_hz: 1000.0,
-            cursor_drag: false,
+            plot: graph::State::default(),
+            hovered_row: None,
             sweep_h: 48.0,
             sweep: false,
             bypass: false,
@@ -329,7 +412,16 @@ impl App {
             Ok(text) => text,
             Err(e) => return self.modal = Some(Modal::Error(format!("Could not read {}: {e}", path.display()))),
         };
-        let imported = preset::parse(&text);
+        let mut imported = preset::parse_raw(&text);
+        if imported.bands.len() > MAX_BANDS {
+            return self.modal = Some(Modal::Error(format!(
+                "{} has {} filters, but Otis holds at most {MAX_BANDS} bands.\n\n\
+                 Remove some filters from the file, then import it again.",
+                path.display(),
+                imported.bands.len()
+            )));
+        }
+        imported.normalize();
         if imported.bands.is_empty() {
             return self.modal = Some(Modal::Error(format!(
                 "No EQ filters found in {}.\n\nOtis imports Equalizer APO text, as exported by AutoEQ and \
@@ -372,9 +464,6 @@ impl App {
     /// Normalise the workspace and fold finished edits into the undo stack.
     fn track_history(&mut self, ctx: &egui::Context) {
         self.workspace.normalize();
-        if let Some(band) = self.selected.and_then(|i| self.workspace.bands.get(i)) {
-            self.cursor_hz = band.freq;
-        }
         if self.workspace == self.committed {
             return;
         }
@@ -392,10 +481,18 @@ impl App {
 
     // --- Band operations --------------------------------------------------------
 
-    fn select(&mut self, index: usize) {
+    /// Select a band and snap the cursor to it (a double-click on its node or row).
+    fn snap_to(&mut self, index: usize) {
         if let Some(band) = self.workspace.bands.get(index) {
             self.selected = Some(index);
             self.cursor_hz = band.freq;
+        }
+    }
+
+    /// Select a band. The cursor stays put; a double-click snaps it (`snap_to`).
+    fn select(&mut self, index: usize) {
+        if index < self.workspace.bands.len() {
+            self.selected = Some(index);
         }
     }
 
@@ -1148,7 +1245,6 @@ impl App {
             .inner
             .on_hover_ui(tip("Cursor", "h / l", "Sweep frequency, and where new bands go. Click to type."));
         if hz_resp.changed() {
-            self.selected = None;
             self.cursor_hz = hz;
         }
 
@@ -1213,7 +1309,9 @@ impl App {
     }
 
     fn band_table(&mut self, ui: &mut Ui) {
+        let previous_hover = self.hovered_row.take();
         let mut select = None;
+        let mut snap = None;
         let mut delete = None;
 
         // #, On and the delete column are fixed; Type, Freq, Gain and Q share
@@ -1325,10 +1423,12 @@ impl App {
                 let is_selected = self.selected == Some(i);
                 // Hovering a widget inside the row still counts as hovering the row.
                 let row_hovered = ui.rect_contains_pointer(row);
+                if row_hovered {
+                    self.hovered_row = Some(i);
+                }
                 let fill = match (is_selected, row_hovered) {
                     (true, _) => theme::ROW_SELECTED,
                     (false, true) => theme::ROW_HOVER,
-                    (false, false) if i % 2 == 1 => theme::ROW_ALT,
                     _ => Color32::TRANSPARENT,
                 };
                 ui.painter().rect_filled(row, 5.0, fill);
@@ -1338,6 +1438,9 @@ impl App {
                 }
                 if row_response.clicked() {
                     select = Some(i);
+                }
+                if row_response.double_clicked() {
+                    snap = Some(i);
                 }
                 let cols = columns(row);
                 // A disabled band stays editable, but the whole row reads as
@@ -1372,9 +1475,10 @@ impl App {
                 let mut c = cell(ui, cols[3], 3, (i, 3));
                 c.multiply_opacity(opacity);
                 let speed = band.freq * 0.004;
-                let freq = num_field(&mut c, &mut band.freq, field(3), "Hz", |n| format!("{n:.1}"), |d| {
+                let mut freq = num_field(&mut c, &mut band.freq, field(3), "Hz", |n| format!("{n:.1}"), |d| {
                     d.range(FREQ_MIN..=FREQ_MAX).speed(speed)
                 });
+                wheel_adjust(&c, &mut freq, &mut band.freq, Wheel::FREQ, FREQ_MIN..=FREQ_MAX);
                 edited |= freq.changed();
 
                 let mut c = cell(ui, cols[4], 4, (i, 4));
@@ -1382,14 +1486,20 @@ impl App {
                 let has_gain = band.kind.has_gain();
                 edited |= c
                     .add_enabled_ui(has_gain, |c| {
-                        num_field(c, &mut band.gain, field(4), "dB", format_db, |d| d.range(-30.0..=30.0).speed(0.05))
+                        let mut r = num_field(c, &mut band.gain, field(4), "dB", format_db, |d| d.range(-30.0..=30.0).speed(0.05));
+                        if has_gain {
+                            wheel_adjust(c, &mut r, &mut band.gain, Wheel::GAIN, -30.0..=30.0);
+                        }
+                        r
                     })
                     .inner
                     .changed();
 
                 let mut c = cell(ui, cols[5], 5, (i, 5));
                 c.multiply_opacity(opacity);
-                let q = num_field(&mut c, &mut band.q, field(5), "", |n| format!("{n:.2}"), |d| d.range(Q_MIN..=Q_MAX).speed(0.01));
+                let mut q =
+                    num_field(&mut c, &mut band.q, field(5), "", |n| format!("{n:.2}"), |d| d.range(Q_MIN..=Q_MAX).speed(0.01));
+                wheel_adjust(&c, &mut q, &mut band.q, Wheel::Q, Q_MIN..=Q_MAX);
                 edited |= q.changed();
 
                 // Delete is always there but muted like the row numbers; it
@@ -1417,9 +1527,16 @@ impl App {
                 }
             }
         });
+        // The graph drew before this table; redraw it so the hover echo is current.
+        if self.hovered_row != previous_hover {
+            ui.ctx().request_repaint();
+        }
 
         if let Some(i) = select {
             self.select(i);
+        }
+        if let Some(i) = snap {
+            self.snap_to(i);
         }
         if let Some(i) = delete {
             self.delete_band(i);
@@ -1488,6 +1605,7 @@ impl App {
             ("Gain down / up", &[&["j"], &["k"]]),
             ("Q wider / narrower", &[&["["], &["]"]]),
             ("Mute / unmute", &[&["m"]]),
+            ("Adjust value under pointer", &[&["Scroll"]]),
             ("Delete band", &[&["d"], &["Del"]]),
             ("Deselect", &[&["Esc"]]),
         ];
@@ -1572,15 +1690,15 @@ impl App {
                 let view = graph::View {
                     workspace: &self.workspace,
                     selected: self.selected,
+                    linked_hover: self.hovered_row,
                     cursor_hz: self.cursor_hz,
                     bypass: self.bypass,
                 };
-                match graph::show(ui, &view, &mut self.cursor_drag) {
+                match graph::show(ui, &view, &mut self.plot) {
                     Some(graph::Event::SelectBand(i)) => self.select(i),
-                    Some(graph::Event::MoveCursor(freq)) => {
-                        self.selected = None;
-                        self.cursor_hz = freq;
-                    }
+                    Some(graph::Event::SnapToBand(i)) => self.snap_to(i),
+                    Some(graph::Event::Deselect) => self.selected = None,
+                    Some(graph::Event::MoveCursor(freq)) => self.cursor_hz = freq,
                     None => {}
                 }
             });
@@ -1739,6 +1857,14 @@ impl eframe::App for App {
         self.sync(&ctx);
         self.keyboard(&ctx);
 
+        // Clicking empty space anywhere deselects the band. Registered first,
+        // so every widget added after it (rows, fields, the graph) sits on top
+        // and keeps its own clicks; only background clicks fall through to it.
+        let background = ui.interact(ui.max_rect(), egui::Id::unique("otis-background"), Sense::click());
+        if background.clicked() {
+            self.selected = None;
+        }
+
         let frame = egui::Frame::new().fill(theme::WINDOW_BG).inner_margin(egui::Margin::symmetric(12, 8));
         egui::Panel::top("routing").frame(frame).show_separator_line(false).show(ui, |ui| {
             self.top_bar(ui);
@@ -1793,5 +1919,21 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_state();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Wheel;
+
+    #[test]
+    fn wheel_steps() {
+        // Linear steps round to display precision, keeping their offset.
+        assert_eq!(Wheel::gain(0.1).apply(2.96, 1.0), 3.1);
+        assert!((Wheel::q(0.01).apply(0.70, -3.0) - 0.67).abs() < 1e-12);
+        assert!((Wheel::q(0.5).apply(0.71, 1.0) - 1.21).abs() < 1e-12);
+        // Ratios scale and round to 0.1 Hz.
+        assert_eq!(Wheel::Ratio(1.01).apply(1000.0, 1.0), 1010.0);
+        assert_eq!(Wheel::Ratio(1.01).apply(1000.0, -1.0), 990.1);
     }
 }

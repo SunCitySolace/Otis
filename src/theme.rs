@@ -6,14 +6,12 @@
 use eframe::egui::{self, Color32, CornerRadius, Stroke, vec2};
 
 pub const WINDOW_BG: Color32 = Color32::from_rgb(0x12, 0x12, 0x14);
-pub const GRAPH_BG: Color32 = Color32::from_rgb(0x0a, 0x0a, 0x0c);
+pub const GRAPH_BG: Color32 = Color32::from_rgb(0x0a, 0x0a, 0x0a);
 pub const SURFACE: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x1e);
 pub const SURFACE_HOVER: Color32 = Color32::from_rgb(0x25, 0x25, 0x29);
 pub const SURFACE_ACTIVE: Color32 = Color32::from_rgb(0x2f, 0x2f, 0x35);
 pub const HAIRLINE: Color32 = Color32::from_rgb(0x28, 0x28, 0x2d);
-pub const GRID: Color32 = Color32::from_rgb(0x17, 0x17, 0x1b);
 pub const ZERO_LINE: Color32 = Color32::from_rgb(0x3f, 0x3f, 0x47);
-pub const PREAMP_LINE: Color32 = Color32::from_rgb(0x34, 0x34, 0x3b);
 pub const TEXT: Color32 = Color32::from_rgb(0xed, 0xed, 0xf0);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8c, 0x8c, 0x96);
 pub const ACCENT: Color32 = Color32::from_rgb(0xe4, 0xe4, 0xe8);
@@ -29,20 +27,47 @@ pub const LED_RED_GLOW: Color32 = Color32::from_rgba_premultiplied(0x3a, 0x10, 0
 pub const WARN: Color32 = Color32::from_rgb(0xe5, 0x85, 0x3a);
 pub const DANGER: Color32 = Color32::from_rgb(0xe8, 0x62, 0x5c);
 pub const CURVE_BYPASSED: Color32 = Color32::from_rgb(0x5a, 0x5a, 0x63);
-pub const CURVE_FILL: Color32 = Color32::from_rgba_premultiplied(0x12, 0x12, 0x14, 0x16);
-pub const BAND_FILL: Color32 = Color32::from_rgba_premultiplied(0x28, 0x28, 0x2d, 0x30);
+/// The selected band's own fill: flat white at ~6%.
+pub const BAND_FILL: Color32 = Color32::from_rgba_premultiplied(15, 15, 15, 15);
 pub const BAND_LINE: Color32 = Color32::from_rgb(0x9a, 0x9a, 0xa4);
+/// Striped reference grids (not the band table, which is unstriped).
 pub const ROW_ALT: Color32 = Color32::from_rgb(0x16, 0x16, 0x19);
 pub const ROW_HOVER: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x23);
 pub const ROW_SELECTED: Color32 = Color32::from_rgb(0x23, 0x23, 0x28);
+// --- Response graph ---------------------------------------------------------
+pub const PLOT_BORDER: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x1d);
+/// Major (decade) and minor vertical grid lines: white at ~9% / ~4%.
+pub const GRID_MAJOR: Color32 = Color32::from_rgba_premultiplied(23, 23, 23, 23);
+pub const GRID_MINOR: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
+/// The 0 dB line (~14%) and the other dB lines (~5.5%).
+pub const GRID_ZERO: Color32 = Color32::from_rgba_premultiplied(36, 36, 36, 36);
+pub const GRID_DB: Color32 = Color32::from_rgba_premultiplied(14, 14, 14, 14);
+/// Dashed preamp baseline, ~10%.
+pub const PREAMP_LINE: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
+/// The response trace and its two stacked micro-bloom passes.
+pub const CURVE: Color32 = Color32::from_rgb(0xf2, 0xf2, 0xf2);
+pub const BLOOM_INNER: Color32 = Color32::from_rgba_premultiplied(11, 11, 11, 11);
+pub const BLOOM_OUTER: Color32 = Color32::from_rgba_premultiplied(4, 4, 4, 4);
+/// Fill between the curve and the preamp baseline: flat white at ~10%.
+pub const CURVE_FILL: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
+/// Band nodes: colour means bypass state only, never selection.
+pub const NODE_ACTIVE: Color32 = Color32::from_rgb(0xe6, 0xe6, 0xe6);
+pub const NODE_BYPASSED: Color32 = Color32::from_rgb(0x4a, 0x4a, 0x4a);
+/// A hovered node's number, beside the dot.
+pub const NODE_NUMBER: Color32 = Color32::from_rgb(0xb4, 0xb4, 0xb4);
+pub const NODE_NUMBER_BYPASSED: Color32 = Color32::from_rgb(0x6a, 0x6a, 0x6a);
+/// Soft halo behind a hovered node: ~12% at the dot, fading to nothing.
+pub const HOVER_HALO_ALPHA: u8 = 30;
+/// Peak alpha of the selection radar ping (~18%).
+pub const PING_ALPHA: u8 = 46;
 /// Recessed module wells (the sweep controls).
 pub const WELL: Color32 = Color32::from_rgb(0x0e, 0x0e, 0x10);
 /// Track of an "On" pill toggle: the LED green, toned down to sit in a table.
 pub const PILL_ON: Color32 = Color32::from_rgb(0x2f, 0xa8, 0x5a);
 /// Faint wash over everything above 0 dB while the response clips.
-pub const CLIP_ZONE: Color32 = Color32::from_rgba_premultiplied(0x0c, 0x03, 0x02, 0x0c);
+pub const CLIP_ZONE: Color32 = Color32::from_rgba_premultiplied(0x14, 0x05, 0x04, 0x14);
 /// Stronger fill where the summed curve itself pokes above 0 dB.
-pub const CLIP_FILL: Color32 = Color32::from_rgba_premultiplied(0x5a, 0x16, 0x14, 0x5a);
+pub const CLIP_FILL: Color32 = Color32::from_rgba_premultiplied(0x84, 0x20, 0x1d, 0x84);
 pub const CLIP_LINE: Color32 = Color32::from_rgba_premultiplied(0x8c, 0x2a, 0x26, 0x8c);
 
 pub fn apply(ctx: &egui::Context) {

@@ -1,12 +1,13 @@
 //! The frequency response canvas, drawn directly with `egui::Painter`.
 //!
-//! The graph is read-only apart from the sweep cursor: bands are edited in
-//! the table or from the keyboard, never dragged here.
+//! The graph is read-only apart from the sweep cursor and selecting a band:
+//! bands are edited in the table or from the keyboard, never dragged here.
+//! The cursor moves only when its line or readout pill is grabbed.
 
 use crate::dsp;
 use crate::model::{FREQ_MAX, FREQ_MIN, Workspace};
 use crate::theme;
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use eframe::epaint::Mesh;
 
 const GRID_FREQS: [(f64, &str); 10] = [
@@ -22,27 +23,142 @@ const GRID_FREQS: [(f64, &str); 10] = [
     (20_000.0, "20k"),
 ];
 const MIN_RANGE_DB: f64 = 12.0;
-const MARKER_RADIUS: f32 = 8.0;
-/// Click target around each marker, a little larger than the dot itself.
+/// The selected band's own curve is stroked only where it departs from the
+/// preamp baseline by at least this much.
+const BAND_STROKE_MIN_DB: f64 = 0.05;
+/// Click target around each node, much larger than the dot itself.
 const HIT_RADIUS: f32 = 12.0;
+/// Horizontal grab distance either side of the cursor line.
+const CURSOR_GRAB: f32 = 6.0;
+
+const DOT_RADIUS: f32 = 2.9;
+/// Dark ring behind each dot (1.5 px wider) that breaks the curve around it.
+const KNOCKOUT_RADIUS: f32 = 4.4;
+/// How far toward white a fully hovered dot moves; bypassed dots brighten
+/// less so they still read as bypassed.
+const HOVER_LIFT_ACTIVE: f32 = 1.0;
+const HOVER_LIFT_BYPASSED: f32 = 0.45;
+const HOVER_SECS: f32 = 0.1;
+/// A hovered dot sits on a soft halo that fades out to this radius.
+const HOVER_HALO_RADIUS: f32 = 9.0;
+
+/// Gap between a node and the nearest corner of its hover number, which sits
+/// diagonally off the dot so the cursor line through the node never covers it.
+const NUMBER_OFFSET: Vec2 = vec2(5.0, 4.0);
+
+const PING_PERIOD: f64 = 1.5;
+const PING_MAX_RADIUS: f32 = 13.0;
 
 pub struct View<'a> {
     pub workspace: &'a Workspace,
     pub selected: Option<usize>,
+    /// A band hovered elsewhere (its table row), shown as if hovered here.
+    pub linked_hover: Option<usize>,
     pub cursor_hz: f64,
     pub bypass: bool,
 }
 
 pub enum Event {
-    /// A band marker was clicked.
+    /// A band node was clicked.
     SelectBand(usize),
-    /// The sweep cursor was clicked or dragged to a frequency.
+    /// A band node was double-clicked: select it and snap the cursor to it.
+    SnapToBand(usize),
+    /// Blank graph space was clicked.
+    Deselect,
+    /// The sweep cursor was dragged to a frequency.
     MoveCursor(f64),
 }
 
-/// Paint the graph into the remaining space. `dragging` is the caller-held
-/// flag for an in-progress cursor drag.
-pub fn show(ui: &mut Ui, view: &View, dragging: &mut bool) -> Option<Event> {
+/// Caller-held graph state: the in-progress cursor drag, plus sample buffers
+/// reused across frames.
+#[derive(Default)]
+pub struct State {
+    dragging: bool,
+    freqs: Vec<f64>,
+    curve: Vec<f64>,
+    points: Vec<Pos2>,
+}
+
+/// A flat fill between `points` and the horizontal line `base_y`, as a
+/// triangle strip so it works for boosts and cuts alike.
+fn area_mesh(points: &[Pos2], base_y: f32, color: Color32) -> Shape {
+    let mut mesh = Mesh::default();
+    mesh.reserve_vertices(points.len() * 2);
+    mesh.reserve_triangles(points.len().saturating_sub(1) * 2);
+    for (i, p) in points.iter().enumerate() {
+        mesh.colored_vertex(*p, color);
+        mesh.colored_vertex(pos2(p.x, base_y), color);
+        if i > 0 {
+            let n = (i * 2) as u32;
+            mesh.add_triangle(n - 2, n - 1, n);
+            mesh.add_triangle(n - 1, n, n + 1);
+        }
+    }
+    Shape::mesh(mesh)
+}
+
+/// A ring that fades from `color` at `inner` to transparent at `outer`.
+fn halo(center: Pos2, inner: f32, outer: f32, color: Color32) -> Shape {
+    const SEGMENTS: u32 = 32;
+    let mut mesh = Mesh::default();
+    for k in 0..SEGMENTS {
+        let dir = Vec2::angled(k as f32 / SEGMENTS as f32 * std::f32::consts::TAU);
+        mesh.colored_vertex(center + dir * inner, color);
+        mesh.colored_vertex(center + dir * outer, Color32::TRANSPARENT);
+        let (a, b) = (2 * k, 2 * ((k + 1) % SEGMENTS));
+        mesh.add_triangle(a, a + 1, b);
+        mesh.add_triangle(a + 1, b, b + 1);
+    }
+    Shape::mesh(mesh)
+}
+
+/// Where a node's number goes: one of the four diagonal corners around the
+/// dot. It prefers the side away from the fill (above a boost, below a cut,
+/// judged against the preamp baseline), then whichever of left/right leaves
+/// more room between the number and the curve, i.e. the obtuse side.
+fn number_rect(center: Pos2, size: Vec2, baseline: f32, curve: &[Pos2], plot: Rect) -> Rect {
+    let rect_at = |right: bool, above: bool| {
+        let (sx, sy) = (if right { 1.0 } else { -1.0 }, if above { -1.0 } else { 1.0 });
+        let corner = center + vec2(sx * NUMBER_OFFSET.x, sy * NUMBER_OFFSET.y);
+        let min = pos2(if right { corner.x } else { corner.x - size.x }, if above { corner.y - size.y } else { corner.y });
+        Rect::from_min_size(min, size)
+    };
+    // Signed distance from the curve to the number's near edge across the
+    // number's width: positive when the curve stays clear of it.
+    let clearance = |rect: Rect, above: bool| -> f32 {
+        let span = curve.iter().filter(|p| p.x >= rect.left() && p.x <= rect.right());
+        if above {
+            span.map(|p| p.y - rect.bottom()).fold(f32::INFINITY, f32::min)
+        } else {
+            span.map(|p| rect.top() - p.y).fold(f32::INFINITY, f32::min)
+        }
+    };
+    let prefer_above = center.y <= baseline;
+    let mut best: Option<(f32, Rect)> = None;
+    for above in [prefer_above, !prefer_above] {
+        for right in [true, false] {
+            let rect = rect_at(right, above);
+            let mut score = clearance(rect, above).min(40.0);
+            if above != prefer_above {
+                score -= 20.0; // inside the fill: only when the outside is cramped
+            }
+            if !plot.contains_rect(rect) {
+                score -= 100.0;
+            }
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, rect));
+            }
+        }
+    }
+    let rect = best.map_or_else(|| rect_at(true, true), |(_, r)| r);
+    // Last resort near the frame: slide it back inside.
+    let dx = (plot.left() - rect.left()).max(0.0) - (rect.right() - plot.right()).max(0.0);
+    let dy = (plot.top() - rect.top()).max(0.0) - (rect.bottom() - plot.bottom()).max(0.0);
+    rect.translate(vec2(dx, dy))
+}
+
+/// Paint the graph into the remaining space.
+pub fn show(ui: &mut Ui, view: &View, state: &mut State) -> Option<Event> {
     let (outer, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     let painter = ui.painter_at(outer);
     let plot = Rect::from_min_max(outer.min + vec2(44.0, 14.0), outer.max - vec2(18.0, 26.0));
@@ -54,9 +170,13 @@ pub fn show(ui: &mut Ui, view: &View, dragging: &mut bool) -> Option<Event> {
     let preamp = view.workspace.preamp_db();
     let combined = |freq: f64| dsp::eq_db(bands, freq) + preamp;
 
-    let steps = (plot.width() / 2.0) as usize;
-    let freqs: Vec<f64> = (0..=steps).map(|i| FREQ_MIN * (FREQ_MAX / FREQ_MIN).powf(i as f64 / steps as f64)).collect();
-    let curve: Vec<f64> = freqs.iter().map(|&f| combined(f)).collect();
+    // Sample the response once per logical point, log-spaced in frequency.
+    let steps = plot.width().ceil().max(1.0) as usize;
+    state.freqs.clear();
+    state.freqs.extend((0..=steps).map(|i| FREQ_MIN * (FREQ_MAX / FREQ_MIN).powf(i as f64 / steps as f64)));
+    state.curve.clear();
+    state.curve.extend(state.freqs.iter().map(|&f| combined(f)));
+    let (freqs, curve) = (&state.freqs, &state.curve);
 
     // ±12 dB by default, growing in 6 dB steps when the response is pushed further.
     // Low/high-pass skirts fall forever, so cuts only count as far as the
@@ -76,18 +196,81 @@ pub fn show(ui: &mut Ui, view: &View, dragging: &mut bool) -> Option<Event> {
         FREQ_MIN * (span * t).exp()
     };
 
-    // Grid.
-    let label_font = FontId::proportional(11.0);
-    for (freq, label) in GRID_FREQS {
-        let x = x_of(freq);
-        painter.vline(x, plot.y_range(), Stroke::new(1.0, theme::GRID));
-        painter.text(pos2(x, plot.bottom() + 6.0), Align2::CENTER_TOP, label, label_font.clone(), theme::TEXT_DIM);
+    state.points.clear();
+    state.points.extend(freqs.iter().zip(curve).map(|(&f, &v)| pos2(x_of(f), y_of(v))));
+    let points = &state.points;
+
+    // Node hit-testing comes first: hover drives the node brightening and
+    // which x-axis badges show.
+    let centers: Vec<Pos2> = bands
+        .iter()
+        .map(|band| pos2(x_of(band.freq), y_of(combined(band.freq)).clamp(plot.top(), plot.bottom())))
+        .collect();
+    let nearest_node = |pos: Pos2| -> Option<usize> {
+        centers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| {
+                let d = pos.distance(c);
+                (d <= HIT_RADIUS).then_some((i, d))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    };
+    let hovered_node = (!state.dragging).then(|| response.hover_pos().and_then(nearest_node)).flatten();
+    let hovered = hovered_node.or(view.linked_hover.filter(|_| !state.dragging));
+    let pressed_at = response
+        .is_pointer_button_down_on()
+        .then(|| ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()))
+        .flatten();
+
+    // The cursor line and its readout pill are the only handles that move it.
+    let cursor_x = x_of(view.cursor_hz);
+    let readout = format!("{} · {:+.1} dB", format_hz(view.cursor_hz), combined(view.cursor_hz));
+    let readout = painter.layout_no_wrap(readout, FontId::monospace(11.5), theme::ON_ACCENT);
+    let pill = Rect::from_center_size(pos2(cursor_x, plot.top() + 12.0), readout.size() + vec2(14.0, 6.0));
+    let shift = (plot.left() - pill.left()).max(0.0) - (pill.right() - plot.right()).max(0.0);
+    let pill = pill.translate(vec2(shift, 0.0));
+    let on_cursor = |pos: Pos2| {
+        pill.contains(pos) || ((pos.x - cursor_x).abs() <= CURSOR_GRAB && (plot.top()..=plot.bottom()).contains(&pos.y))
+    };
+    let hovering_cursor = !state.dragging && hovered_node.is_none() && response.hover_pos().is_some_and(on_cursor);
+
+    // A press picks, in order: a node, the cursor, or blank space (deselect).
+    let mut event = None;
+    if let Some(pos) = pressed_at {
+        if let Some(i) = nearest_node(pos) {
+            event = Some(Event::SelectBand(i));
+        } else if on_cursor(pos) {
+            state.dragging = true;
+        } else {
+            event = Some(Event::Deselect);
+        }
     }
+    // The double-click's first click already selected the node; its second
+    // also snaps the cursor there.
+    if response.double_clicked()
+        && let Some(i) = response.interact_pointer_pos().and_then(nearest_node)
+    {
+        event = Some(Event::SnapToBand(i));
+    }
+
+    // 1. Plot surface and grid.
+    painter.rect_filled(plot, 0.0, theme::GRAPH_BG);
+    for (freq, _) in GRID_FREQS {
+        let color = match freq {
+            100.0 | 1000.0 | 10_000.0 => theme::GRID_MAJOR,
+            20.0 | 20_000.0 => continue, // the plot border
+            _ => theme::GRID_MINOR,
+        };
+        painter.vline(x_of(freq), plot.y_range(), Stroke::new(1.0, color));
+    }
+    let label_font = FontId::proportional(11.0);
     let db_step = if range <= 24.0 { 6.0 } else { 12.0 };
     let mut db = -range;
     while db <= range {
-        if db != 0.0 {
-            painter.hline(plot.x_range(), y_of(db), Stroke::new(1.0, theme::GRID));
+        if db != 0.0 && db.abs() < range {
+            painter.hline(plot.x_range(), y_of(db), Stroke::new(1.0, theme::GRID_DB));
         }
         painter.text(
             pos2(plot.left() - 8.0, y_of(db)),
@@ -98,12 +281,54 @@ pub fn show(ui: &mut Ui, view: &View, dragging: &mut bool) -> Option<Event> {
         );
         db += db_step;
     }
+    painter.hline(plot.x_range(), y_of(0.0), Stroke::new(1.0, theme::GRID_ZERO));
 
-    // 1. The 0 dB reference line, plus a subtle preamp baseline when shifted.
-    painter.hline(plot.x_range(), y_of(0.0), Stroke::new(1.0, theme::ZERO_LINE));
+    // 2. X-axis frequency labels.
+    for (freq, label) in GRID_FREQS {
+        painter.text(pos2(x_of(freq), plot.bottom() + 6.0), Align2::CENTER_TOP, label, label_font.clone(), theme::TEXT_DIM);
+    }
 
+    // Everything on the curve stays inside the plot frame.
     let clipped = painter.with_clip_rect(plot);
     let baseline = y_of(preamp);
+
+    // 3. Clip warning: with Auto Preamp off, a response that sums above 0 dB
+    //    clips. Tint the whole region above 0 dB, and more strongly the part
+    //    of the curve that actually overshoots.
+    let zero_y = y_of(0.0);
+    if !view.workspace.auto_preamp && highest > 0.01 {
+        clipped.rect_filled(Rect::from_min_max(plot.min, pos2(plot.right(), zero_y)), 0.0, theme::CLIP_ZONE);
+        let over: Vec<Pos2> = points.iter().map(|p| pos2(p.x, p.y.min(zero_y))).collect();
+        clipped.add(area_mesh(&over, zero_y, theme::CLIP_FILL));
+        clipped.hline(plot.x_range(), zero_y, Stroke::new(1.0, theme::CLIP_LINE));
+    }
+
+    // 4. A flat fill under (or over, for cuts) the curve, to the preamp baseline.
+    if !view.bypass {
+        clipped.add(area_mesh(points, baseline, theme::CURVE_FILL));
+    }
+
+    // 5. The selected band's own curve, with a fainter flat fill to the baseline.
+    if let Some(band) = view.selected.and_then(|i| bands.get(i)) {
+        let own_db: Vec<f64> = freqs.iter().map(|&f| dsp::band_db(band, f)).collect();
+        let own: Vec<Pos2> = freqs.iter().zip(&own_db).map(|(&f, &db)| pos2(x_of(f), y_of(preamp + db))).collect();
+        clipped.add(area_mesh(&own, baseline, theme::BAND_FILL));
+        // Stroke only where the band actually moves the response: elsewhere
+        // its curve lies on the preamp baseline and would hide the dashes.
+        let mut run: Vec<Pos2> = Vec::new();
+        for (p, db) in own.iter().zip(&own_db) {
+            if db.abs() >= BAND_STROKE_MIN_DB {
+                run.push(*p);
+            } else if !run.is_empty() {
+                clipped.line(std::mem::take(&mut run), Stroke::new(1.0, theme::BAND_LINE));
+            }
+        }
+        if run.len() > 1 {
+            clipped.line(run, Stroke::new(1.0, theme::BAND_LINE));
+        }
+    }
+
+    // 6. The preamp baseline, when shifted away from 0 dB.
     if preamp.abs() > 0.05 && baseline >= plot.top() && baseline <= plot.bottom() {
         clipped.extend(Shape::dashed_line(
             &[pos2(plot.left(), baseline), pos2(plot.right(), baseline)],
@@ -113,139 +338,86 @@ pub fn show(ui: &mut Ui, view: &View, dragging: &mut bool) -> Option<Event> {
         ));
     }
 
-    let to_points = |values: &[f64]| -> Vec<Pos2> { freqs.iter().zip(values).map(|(&f, &v)| pos2(x_of(f), y_of(v))).collect() };
-    let area_mesh = |points: &[Pos2], base_y: f32, color: Color32| -> Shape {
-        let mut mesh = Mesh::default();
-        for (i, p) in points.iter().enumerate() {
-            mesh.colored_vertex(*p, color);
-            mesh.colored_vertex(pos2(p.x, base_y), color);
-            if i > 0 {
-                let n = (i * 2) as u32;
-                mesh.add_triangle(n - 2, n - 1, n);
-                mesh.add_triangle(n - 1, n, n + 1);
-            }
-        }
-        Shape::mesh(mesh)
-    };
-
-    // 2. Clip warning: with Auto Preamp off, a response that sums above 0 dB
-    //    clips. Tint the whole region above 0 dB, and more strongly the part
-    //    of the curve that actually overshoots.
-    let points = to_points(&curve);
-    let zero_y = y_of(0.0);
-    if !view.workspace.auto_preamp && highest > 0.01 {
-        clipped.rect_filled(Rect::from_min_max(plot.min, pos2(plot.right(), zero_y)), 0.0, theme::CLIP_ZONE);
-        let over: Vec<Pos2> = points.iter().map(|p| pos2(p.x, p.y.min(zero_y))).collect();
-        clipped.add(area_mesh(&over, zero_y, theme::CLIP_FILL));
-        clipped.hline(plot.x_range(), zero_y, Stroke::new(1.0, theme::CLIP_LINE));
-    }
-
-    // 3. Subtle warm wash under the combined curve relative to the preamp baseline.
-    if !view.bypass {
-        clipped.add(area_mesh(&points, baseline, theme::CURVE_FILL));
-    }
-
-    // 4. The selected band's own curve, softly shaded from the preamp baseline.
-    if let Some(band) = view.selected.and_then(|i| bands.get(i)) {
-        let own: Vec<f64> = freqs.iter().map(|&f| preamp + dsp::band_db(band, f)).collect();
-        let own_points = to_points(&own);
-        clipped.add(area_mesh(&own_points, baseline, theme::BAND_FILL));
-        clipped.line(own_points, Stroke::new(1.0, theme::BAND_LINE));
-    }
-
-    // 5. The combined, preamp-shifted response. Dimmed and dashed under
-    //    bypass, when it is not what you are hearing.
+    // 7. The combined, preamp-shifted response: two faint bloom passes under
+    //    a crisp core. Dimmed and dashed under bypass, when it is not what
+    //    you are hearing.
     if view.bypass {
-        clipped.extend(Shape::dashed_line(&points, Stroke::new(1.5, theme::CURVE_BYPASSED), 6.0, 5.0));
+        clipped.extend(Shape::dashed_line(points, Stroke::new(1.5, theme::CURVE_BYPASSED), 6.0, 5.0));
     } else {
-        clipped.line(points, Stroke::new(2.0, theme::ACCENT));
+        clipped.line(points.clone(), Stroke::new(6.0, theme::BLOOM_OUTER));
+        clipped.line(points.clone(), Stroke::new(3.0, theme::BLOOM_INNER));
+        clipped.line(points.clone(), Stroke::new(1.5, theme::CURVE));
     }
 
-    // 6. Numbered band markers on the curve. Click nearest to select; never draggable.
-    let centers: Vec<Pos2> = bands
-        .iter()
-        .map(|band| pos2(x_of(band.freq), y_of(combined(band.freq)).clamp(plot.top(), plot.bottom())))
-        .collect();
-    let hit_radius = HIT_RADIUS;
-    let nearest_marker = |pos: Pos2| -> Option<usize> {
-        centers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &c)| {
-                let d = pos.distance(c);
-                (d <= hit_radius).then_some((i, d))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i)
-    };
+    painter.rect_stroke(plot, 0.0, Stroke::new(1.0, theme::PLOT_BORDER), StrokeKind::Inside);
 
-    let hovered_band = (!*dragging).then(|| response.hover_pos().and_then(nearest_marker)).flatten();
-    let pressed_at = response
-        .is_pointer_button_down_on()
-        .then(|| ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()))
-        .flatten();
-    let mut event = pressed_at.and_then(nearest_marker).map(Event::SelectBand);
-
-    // 7. Markers: hollow rings that punch through the curve; the selected band
-    //    is a solid off-white disc with no outline. Hovered and selected draw last.
+    // 8. Band nodes. Colour = bypass state, ping = selection; hover brightens
+    //    the dot over a soft halo.
+    //    Hovered and selected draw last.
     let mut order: Vec<usize> = (0..bands.len()).collect();
-    order.sort_by_key(|&i| {
-        if view.selected == Some(i) {
-            2
-        } else if hovered_band == Some(i) {
-            1
-        } else {
-            0
-        }
-    });
-    let number_font = FontId::proportional(10.5);
+    order.sort_by_key(|&i| (view.selected == Some(i), hovered == Some(i)));
+    let ctx = ui.ctx();
+    let mut numbers: Vec<(usize, f32)> = Vec::new();
     for i in order {
-        let band = &bands[i];
         let center = centers[i];
-        let selected = view.selected == Some(i);
-        let hovered = hovered_band == Some(i);
-        let (fill, stroke, text) = match (selected, hovered, band.enabled) {
-            (true, _, true) => (theme::ACCENT, Stroke::NONE, theme::ON_ACCENT),
-            (true, _, false) => (theme::CURVE_BYPASSED, Stroke::NONE, theme::ON_ACCENT),
-            (false, true, true) => (theme::SURFACE_HOVER, Stroke::new(1.5, theme::TEXT), theme::TEXT),
-            (false, true, false) => (theme::SURFACE, Stroke::new(1.25, theme::TEXT_DIM), theme::TEXT),
-            (false, false, true) => (theme::GRAPH_BG, Stroke::new(1.25, theme::BAND_LINE), theme::TEXT),
-            (false, false, false) => (theme::GRAPH_BG, Stroke::new(1.0, theme::ZERO_LINE), theme::TEXT_DIM),
-        };
-        painter.circle(center, MARKER_RADIUS, fill, stroke);
-        // Nudge down half a pixel: proportional digits sit high in their line box.
-        painter.text(center + vec2(0.0, 0.5), Align2::CENTER_CENTER, (i + 1).to_string(), number_font.clone(), text);
+        let base = if bands[i].enabled { theme::NODE_ACTIVE } else { theme::NODE_BYPASSED };
+        let lift = if bands[i].enabled { HOVER_LIFT_ACTIVE } else { HOVER_LIFT_BYPASSED };
+        let hover =
+            ctx.animate_value_with_time(egui::Id::unique(("otis-node-hover", i)), (hovered == Some(i)) as u8 as f32, HOVER_SECS);
+
+        if view.selected == Some(i) {
+            // Radar ping: one ring per cycle, eased out so it leaves the dot
+            // quickly and settles at its full radius as it fades.
+            let phase = (ui.input(|inp| inp.time) % PING_PERIOD / PING_PERIOD) as f32;
+            let eased = 1.0 - (1.0 - phase).powi(3);
+            let radius = KNOCKOUT_RADIUS + (PING_MAX_RADIUS - KNOCKOUT_RADIUS) * eased;
+            let alpha = (theme::PING_ALPHA as f32 * (1.0 - phase)).round() as u8;
+            painter.circle_stroke(center, radius, Stroke::new(1.0, Color32::from_white_alpha(alpha)));
+        }
+        if hover > 0.0 {
+            let alpha = (theme::HOVER_HALO_ALPHA as f32 * hover).round() as u8;
+            painter.add(halo(center, KNOCKOUT_RADIUS, HOVER_HALO_RADIUS, Color32::from_white_alpha(alpha)));
+        }
+        painter.circle_filled(center, KNOCKOUT_RADIUS, theme::GRAPH_BG);
+        painter.circle_filled(center, DOT_RADIUS, base.lerp_to_gamma(Color32::WHITE, hover * lift));
+        let shown = if view.selected == Some(i) { 1.0 } else { hover };
+        if shown > 0.0 {
+            numbers.push((i, shown));
+        }
     }
 
-    // 8. The sweep cursor (Hi-Res Gold) over the markers, with its readout pill on top.
-    let cursor_x = x_of(view.cursor_hz);
+    // 9. Band numbers for the selected node and hovered ones (on the graph or
+    //    in the table), drawn above every dot.
+    let number_font = FontId::proportional(10.5);
+    for (i, fade) in numbers {
+        let galley = painter.layout_no_wrap((i + 1).to_string(), number_font.clone(), Color32::PLACEHOLDER);
+        let rect = number_rect(centers[i], galley.size(), baseline, points, plot);
+        let color = if bands[i].enabled { theme::NODE_NUMBER } else { theme::NODE_NUMBER_BYPASSED };
+        painter.galley(rect.min, galley, color.gamma_multiply(fade));
+    }
+    // The ping is the only continuous animation: repaint only while a band
+    // is selected, so an idle window costs no CPU.
+    if view.selected.is_some() {
+        ctx.request_repaint();
+    }
+
+    // 10. The sweep cursor (Hi-Res Gold) over the nodes, with its readout pill on top.
     painter.vline(cursor_x, plot.y_range(), Stroke::new(1.5, theme::CURSOR));
-    let readout = format!("{} · {:+.1} dB", format_hz(view.cursor_hz), combined(view.cursor_hz));
-    let galley = painter.layout_no_wrap(readout, FontId::monospace(11.5), theme::ON_ACCENT);
-    let pill = Rect::from_center_size(pos2(cursor_x, plot.top() + 12.0), galley.size() + vec2(14.0, 6.0));
-    let shift = (plot.left() - pill.left()).max(0.0) - (pill.right() - plot.right()).max(0.0);
-    let pill = pill.translate(vec2(shift, 0.0));
     painter.rect_filled(pill, pill.height() / 2.0, theme::CURSOR);
-    painter.galley(pill.center() - galley.size() / 2.0, galley, Color32::PLACEHOLDER);
+    painter.galley(pill.center() - readout.size() / 2.0, readout, Color32::PLACEHOLDER);
 
-    // Interaction: a press on a marker selects it; a press anywhere else
-    // starts a cursor drag.
-    if response.is_pointer_button_down_on() {
-        if pressed_at.is_some() {
-            *dragging = event.is_none();
-        }
-        if *dragging && let Some(pos) = response.interact_pointer_pos() {
-            event = Some(Event::MoveCursor(freq_at(pos.x)));
-        }
-    } else {
-        *dragging = false;
+    // A cursor drag lasts while the button stays down; it leaves the band
+    // selection alone.
+    if !response.is_pointer_button_down_on() {
+        state.dragging = false;
     }
-    if *dragging {
+    if state.dragging && let Some(pos) = response.interact_pointer_pos() {
+        event = Some(Event::MoveCursor(freq_at(pos.x)));
+    }
+    if state.dragging || hovering_cursor {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-    } else if hovered_band.is_some() {
+    } else if hovered_node.is_some() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    } else if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
     event
 }
