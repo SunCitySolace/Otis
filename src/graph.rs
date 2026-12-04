@@ -74,6 +74,8 @@ pub enum Event {
 #[derive(Default)]
 pub struct State {
     dragging: bool,
+    /// The node under the pointer, for the band table to echo.
+    pub hovered_node: Option<usize>,
     freqs: Vec<f64>,
     curve: Vec<f64>,
     points: Vec<Pos2>,
@@ -98,7 +100,7 @@ fn area_mesh(points: &[Pos2], base_y: f32, color: Color32) -> Shape {
 }
 
 /// A ring that fades from `color` at `inner` to transparent at `outer`.
-fn halo(center: Pos2, inner: f32, outer: f32, color: Color32) -> Shape {
+pub fn halo(center: Pos2, inner: f32, outer: f32, color: Color32) -> Shape {
     const SEGMENTS: u32 = 32;
     let mut mesh = Mesh::default();
     for k in 0..SEGMENTS {
@@ -218,6 +220,7 @@ pub fn show(ui: &mut Ui, view: &View, state: &mut State) -> Option<Event> {
             .map(|(i, _)| i)
     };
     let hovered_node = (!state.dragging).then(|| response.hover_pos().and_then(nearest_node)).flatten();
+    state.hovered_node = hovered_node;
     let hovered = hovered_node.or(view.linked_hover.filter(|_| !state.dragging));
     let pressed_at = response
         .is_pointer_button_down_on()
@@ -227,7 +230,7 @@ pub fn show(ui: &mut Ui, view: &View, state: &mut State) -> Option<Event> {
     // The cursor line and its readout pill are the only handles that move it.
     let cursor_x = x_of(view.cursor_hz);
     let readout = format!("{} · {:+.1} dB", format_hz(view.cursor_hz), combined(view.cursor_hz));
-    let readout = painter.layout_no_wrap(readout, FontId::monospace(11.5), theme::ON_ACCENT);
+    let readout = painter.layout_no_wrap(readout, FontId::monospace(11.5), theme::ON_PRIMARY);
     let pill = Rect::from_center_size(pos2(cursor_x, plot.top() + 12.0), readout.size() + vec2(14.0, 6.0));
     let shift = (plot.left() - pill.left()).max(0.0) - (pill.right() - plot.right()).max(0.0);
     let pill = pill.translate(vec2(shift, 0.0));

@@ -1,4 +1,4 @@
-//! The tuning GUI: one window, four stacked zones plus a slim footer.
+//! The tuning GUI: one window, four stacked zones between a title bar and a slim footer.
 
 use crate::dsp::{self, PreviewParams};
 use crate::graph::{self, format_hz};
@@ -6,8 +6,9 @@ use crate::model::{Band, FEED_MAX, FEED_MIN, FREQ_MAX, FREQ_MIN, FilterType, MAX
 use crate::pw::{self, Graph};
 use crate::pwconf::{self, SINK_NAME};
 use crate::store::{self, Config, Devices, State};
-use crate::{logo, preset, system, theme};
-use eframe::egui::{self, Align, Button, Color32, ComboBox, DragValue, Key, Layout, Rect, RichText, Sense, Ui};
+use crate::chrome::{self, Chrome};
+use crate::{logo, preset, system, theme, widgets};
+use eframe::egui::{self, Align, Button, Color32, DragValue, Key, Layout, Rect, RichText, Sense, Ui};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -26,6 +27,8 @@ const FLASH_DURATION: Duration = Duration::from_secs(3);
 const MIN_GRAPH_H: f32 = 220.0;
 /// …nor so tall that the band table drops below this.
 const MIN_BANDS_H: f32 = 110.0;
+/// Above and below the footer's controls.
+const FOOTER_PAD: i8 = 8;
 
 /// Gap between a numeric field's right edge and its unit (or number).
 const NUM_INSET_PX: f32 = 8.0;
@@ -35,18 +38,24 @@ fn format_db(n: f64) -> String {
     if n.abs() < 0.05 { "0.0".into() } else { format!("{n:+.1}") }
 }
 
-/// A number right-aligned in `rect` in monospace, followed by a muted unit.
-fn paint_number(ui: &Ui, rect: Rect, text: &str, unit: &str) {
+/// A number in monospace followed by a smaller unit, ending at `right_center`.
+fn paint_value(ui: &Ui, right_center: egui::Pos2, text: &str, unit: &str, color: Color32, unit_color: Color32) {
     let painter = ui.painter();
-    let mut right = rect.right() - NUM_INSET_PX;
-    let y = rect.center().y;
+    let egui::Pos2 { x: mut right, y } = right_center;
     if !unit.is_empty() {
         let unit_rect =
-            painter.text(egui::pos2(right, y), egui::Align2::RIGHT_CENTER, unit, egui::FontId::proportional(11.0), theme::TEXT_DIM);
+            painter.text(egui::pos2(right, y), egui::Align2::RIGHT_CENTER, unit, egui::FontId::proportional(11.0), unit_color);
         right = unit_rect.left() - 4.0;
     }
     let mono = egui::TextStyle::Monospace.resolve(ui.style());
-    painter.text(egui::pos2(right, y), egui::Align2::RIGHT_CENTER, text, mono, theme::TEXT);
+    painter.text(egui::pos2(right, y), egui::Align2::RIGHT_CENTER, text, mono, color);
+}
+
+/// The number and muted unit of a field, `inset` from its right edge.
+fn paint_number(ui: &Ui, rect: Rect, inset: f32, text: &str, unit: &str) {
+    let (color, unit_color) =
+        if ui.is_enabled() { (theme::TEXT, theme::TEXT_DIM) } else { (theme::TEXT_DISABLED, theme::TEXT_DISABLED) };
+    paint_value(ui, rect.right_center() - egui::vec2(inset, 0.0), text, unit, color, unit_color);
 }
 
 /// A DragValue whose number reads right-aligned with a muted unit.
@@ -61,8 +70,22 @@ fn num_field(
     format: fn(f64) -> String,
     configure: impl FnOnce(DragValue) -> DragValue,
 ) -> egui::Response {
+    num_field_inset(ui, value, size, NUM_INSET_PX, unit, format, configure)
+}
+
+/// `num_field` with its own gap between the right edge and the unit.
+fn num_field_inset(
+    ui: &mut Ui,
+    value: &mut f64,
+    size: egui::Vec2,
+    inset: f32,
+    unit: &str,
+    format: fn(f64) -> String,
+    configure: impl FnOnce(DragValue) -> DragValue,
+) -> egui::Response {
     let (response, typing) = ui
         .scope(|ui| {
+            theme::wells(ui);
             ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
             // DragValue takes the next auto id, so this is the id it focuses under.
             let id = ui.next_auto_id();
@@ -78,7 +101,7 @@ fn num_field(
         })
         .inner;
     if !typing {
-        paint_number(ui, response.rect, &format(*value), unit);
+        paint_number(ui, response.rect, inset, &format(*value), unit);
     }
     response
 }
@@ -196,6 +219,8 @@ pub fn run() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Otis")
             .with_app_id("otis")
+            // Otis paints its own frame; see `chrome`.
+            .with_decorations(false)
             .with_inner_size([1180.0, 720.0])
             .with_min_inner_size([1120.0, 540.0]),
         ..Default::default()
@@ -229,6 +254,7 @@ enum Modal {
 }
 
 struct App {
+    chrome: Chrome,
     pw: pw::Handle,
     graph: Graph,
     /// Writer for the audio thread's parameters; replaced per preview stream.
@@ -292,6 +318,7 @@ impl App {
         let repaint = ctx.clone();
         let state = State::load().unwrap_or_default();
         let mut app = App {
+            chrome: Chrome::default(),
             pw: pw::Handle::spawn(move || repaint.request_repaint()),
             graph: Graph::default(),
             params_tx: None,
@@ -573,10 +600,10 @@ impl App {
             (keys, i.modifiers)
         });
         // Default / Shift (coarse) / Alt (fine) steps.
-        let (freq_step, gain_step, q_step) = match (mods.shift, mods.alt) {
-            (true, _) => (1.10, 2.0, 0.5),
-            (_, true) => (1.005, 0.1, 0.02),
-            _ => (1.02, 0.5, 0.1),
+        let (freq_step, gain_step, q_step, level_step) = match (mods.shift, mods.alt) {
+            (true, _) => (1.10, 2.0, 0.5, 6.0),
+            (_, true) => (1.005, 0.1, 0.02, 1.0),
+            _ => (1.02, 0.5, 0.1, 2.0),
         };
 
         for key in keys {
@@ -587,9 +614,14 @@ impl App {
                 continue;
             }
             match key {
-                // Like their buttons, these need a connected output to preview on.
+                // Like their controls: Sweep needs a connected output, Bypass and Level a running sweep.
                 Key::Space if self.device_online() => self.sweep = !self.sweep,
-                Key::B if self.device_online() => self.bypass = !self.bypass,
+                Key::B if self.sweep => self.bypass = !self.bypass,
+                // Shift+= arrives as Plus.
+                Key::Minus | Key::Equals | Key::Plus if self.sweep => {
+                    let delta = if key == Key::Minus { -level_step } else { level_step };
+                    self.level_db = (self.level_db + delta).clamp(dsp::LEVEL_MIN_DB, dsp::LEVEL_CAP_DB);
+                }
                 Key::A => self.add_band(),
                 Key::Tab => {
                     self.cycle_band(mods.shift);
@@ -772,6 +804,10 @@ impl App {
         let fading = self.pause_at.is_some_and(|t| Instant::now() < t);
         if fading {
             ctx.request_repaint_after(PAUSE_DELAY / 3);
+        } else if !self.sweep {
+            // Every sweep starts through the EQ. Not before the fade-out is
+            // over, or its last moment would switch back audibly.
+            self.bypass = false;
         }
         let cmd = (self.device.clone().filter(|_| online), self.sweep || fading);
         if cmd != self.last_preview_cmd {
@@ -876,8 +912,6 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            logo::lockup(ui);
-            ui.separator();
             ui.label(RichText::new("Output").color(theme::TEXT_DIM));
             self.device_picker(ui);
             ui.label(RichText::new("Preset").color(theme::TEXT_DIM));
@@ -890,16 +924,10 @@ impl App {
                 self.main_menu(ui);
 
                 let busy = self.restart_rx.is_some();
-                let apply_label = if matches!(self.restarting, Some((RestartAction::Apply, _))) {
-                    "Restarting…"
-                } else {
-                    "Apply to PipeWire"
-                };
-                let apply = Button::new(RichText::new(apply_label).strong().color(theme::ON_ACCENT)).fill(theme::ACCENT);
-                let apply = ui
-                    .add_enabled(!busy, apply)
-                    .on_hover_ui(|ui| Self::restart_tip(ui, RestartAction::Apply))
-                    .on_disabled_hover_ui(|ui| Self::restart_tip(ui, RestartAction::Apply));
+                let text = if busy { "Restarting…" } else { "Apply to PipeWire" };
+                // Fixed width so the label swap does not move its edge.
+                let apply = Button::new(widgets::label(text, !busy)).min_size(egui::vec2(124.0, 0.0));
+                let apply = widgets::raised(ui, !busy, apply).on_hover_ui(|ui| Self::restart_tip(ui, RestartAction::Apply));
                 if apply.clicked() {
                     self.request_restart(RestartAction::Apply);
                 }
@@ -909,30 +937,31 @@ impl App {
 
     /// Everything that is not part of the tuning loop.
     fn main_menu(&mut self, ui: &mut Ui) {
-        // Painted: three crisp bars, matching the arrow beside Save.
-        let menu = ui.add(Button::new("").min_size(egui::vec2(28.0, 0.0))).on_hover_text("Menu");
+        // Painted: three hairlines, like the dots beside Save.
+        let menu = widgets::raised(ui, true, Button::new("").min_size(egui::vec2(28.0, 0.0))).on_hover_text("Menu");
         let c = menu.rect.center();
         for dy in [-4.0, 0.0, 4.0] {
-            ui.painter().hline(c.x - 6.0..=c.x + 6.0, c.y + dy, egui::Stroke::new(1.5, theme::TEXT));
+            ui.painter().hline(c.x - 6.0..=c.x + 6.0, c.y + dy, egui::Stroke::new(theme::GLYPH_W, theme::TEXT));
         }
         if menu.clicked() {
             self.config_exists = pwconf::exists();
         }
         let busy = self.restart_rx.is_some();
-        egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+        egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).style(theme::menu).show(|ui| {
             ui.set_min_width(210.0);
-            let disable = ui.add_enabled(!busy && self.config_exists, Button::new("Disable EQ"));
+            let can_disable = !busy && self.config_exists;
+            let disable = ui.add_enabled(can_disable, Button::new(widgets::label("Disable EQ", can_disable)));
             menu_tip(&disable, |ui| {
                 if self.config_exists {
                     Self::restart_tip(ui, RestartAction::Disable);
                 } else {
-                    tip("Disable EQ", "", "No active config: Otis has not applied an EQ to PipeWire.")(ui);
+                    ui.label("No active Otis config in PipeWire.");
                 }
             });
             if disable.clicked() {
                 self.request_restart(RestartAction::Disable);
             }
-            let restart = ui.add_enabled(!busy, Button::new("Restart PipeWire…"));
+            let restart = ui.add_enabled(!busy, Button::new(widgets::label("Restart PipeWire…", !busy)));
             menu_tip(&restart, |ui| Self::restart_tip(ui, RestartAction::Restart));
             if restart.clicked() {
                 self.request_restart(RestartAction::Restart);
@@ -956,7 +985,8 @@ impl App {
     /// (if any), then the services it restarts. Shown in the confirmation dialog.
     fn restart_plan(&self, ui: &mut Ui, action: RestartAction) {
         let writes = action == RestartAction::Apply && self.wants_eq();
-        egui::Grid::new(("restart-plan", writes)).num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
+        let grid = egui::Grid::new(("restart-plan", writes)).num_columns(2).spacing([12.0, 6.0]);
+        let rows = |ui: &mut Ui| {
             let mono = |text: String| RichText::new(text).monospace().size(11.5).color(theme::TEXT);
             if action != RestartAction::Restart {
                 ui.label(RichText::new(if writes { "Writes" } else { "Deletes" }).color(theme::TEXT_DIM));
@@ -965,13 +995,14 @@ impl App {
             }
             ui.label(RichText::new("Restarts").color(theme::TEXT_DIM));
             if self.active_units.is_empty() {
-                ui.label(RichText::new("no PipeWire user services found").color(theme::WARN));
+                ui.label(RichText::new("no PipeWire user services found").color(theme::DANGER));
             } else {
                 let units: Vec<_> = self.active_units.iter().map(|u| u.trim_end_matches(".service")).collect();
                 ui.label(mono(units.join(", ")));
             }
             ui.end_row();
-        });
+        };
+        widgets::well(ui, egui::Margin::symmetric(12, 10), |ui| grid.show(ui, rows));
     }
 
     /// Static tooltip for Apply / Disable / Restart: what the button does to the system.
@@ -1007,7 +1038,7 @@ impl App {
             ui.label(mono("pipewire, wireplumber, pipewire-pulse"));
             ui.end_row();
         });
-        ui.label(RichText::new(Self::restart_warning(action)).size(11.0).color(theme::WARN));
+        ui.label(RichText::new(Self::restart_warning(action)).size(11.0).color(theme::TEXT));
     }
 
     fn restart_warning(action: RestartAction) -> &'static str {
@@ -1023,30 +1054,30 @@ impl App {
         }
     }
 
-    /// Save, with the less frequent Save As / Import tucked into a menu beside it.
+    /// Save, and a separate menu for the less frequent Save As / Import, which
+    /// stay available when there is nothing to save.
     fn preset_actions(&mut self, ui: &mut Ui) {
         ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
+            const SAVE_TIP: &str = "Save edits to the current preset. Only \"Apply to PipeWire\" changes what you hear.";
             let dirty = self.dirty();
-            let save_hint = "Save edits to the current preset. Only \"Apply to PipeWire\" changes what you hear.";
-            let save = ui.add_enabled(dirty, Button::new("Save")).on_hover_text(save_hint).on_disabled_hover_text(save_hint);
+            let save = widgets::raised(ui, dirty, Button::new(widgets::label("Save", dirty)))
+                .on_hover_text(SAVE_TIP)
+                .on_disabled_hover_text(SAVE_TIP);
             if save.clicked() {
                 self.save(None);
             }
-            // Painted: the bundled fonts have no arrow glyphs.
-            let more = ui.add(Button::new("").min_size(egui::vec2(22.0, 0.0))).on_hover_text("\"Save As…\" and \"Import…\"");
-            let c = more.rect.center();
-            let arrow = vec![egui::pos2(c.x - 4.0, c.y - 2.0), egui::pos2(c.x + 4.0, c.y - 2.0), egui::pos2(c.x, c.y + 3.0)];
-            ui.painter().add(egui::Shape::convex_polygon(arrow, theme::TEXT, egui::Stroke::NONE));
+            let more = widgets::more_button(ui).on_hover_text("\"Save As…\" and \"Import…\"");
             let (mut save_as, mut import) = (false, false);
-            egui::Popup::menu(&more).show(|ui| {
+            egui::Popup::menu(&more).style(theme::menu).show(|ui| {
                 ui.set_min_width(150.0);
                 save_as = ui
                     .button("Save As…")
                     .on_hover_text("Save under a new name.")
                     .clicked();
+                let can_import = self.import_rx.is_none();
                 import = ui
-                    .add_enabled(self.import_rx.is_none(), Button::new("Import…"))
+                    .add_enabled(can_import, Button::new(widgets::label("Import…", can_import)))
                     .on_hover_ui(tip("Import", "", "An Equalizer APO / AutoEQ .txt file. Or drop one on the window."))
                     .clicked();
             });
@@ -1073,19 +1104,18 @@ impl App {
     fn device_picker(&mut self, ui: &mut Ui) {
         let current = self.device.as_deref().map(|d| self.device_label(d)).unwrap_or_else(|| "No output".into());
         let mut picked = None;
-        ComboBox::from_id_salt("device")
-            .width(200.0)
+        widgets::combo("device", 200.0)
             .selected_text(current)
             .show_ui(ui, |ui| {
                 for sink in &self.graph.sinks {
-                    if ui.selectable_label(self.device.as_deref() == Some(&sink.name), &sink.description).clicked() {
+                    if widgets::choice(ui, self.device.as_deref() == Some(&sink.name), RichText::new(&sink.description)).clicked() {
                         picked = Some(sink.name.clone());
                     }
                 }
                 // Mapped devices that are unplugged stay listed, greyed out.
                 for name in self.devices.devices.keys().filter(|name| self.graph.sink(name).is_none()) {
                     let label = RichText::new(self.device_label(name)).color(theme::TEXT_DIM);
-                    if ui.selectable_label(self.device.as_deref() == Some(name), label).clicked() {
+                    if widgets::choice(ui, self.device.as_deref() == Some(name), label).clicked() {
                         picked = Some(name.clone());
                     }
                 }
@@ -1104,15 +1134,14 @@ impl App {
         let dirty = self.dirty();
         let current = format!("{}{}", self.preset.as_deref().unwrap_or("None"), if dirty { " *" } else { "" });
         let mut picked = None;
-        ComboBox::from_id_salt("preset")
-            .width(150.0)
+        widgets::combo("preset", 150.0)
             .selected_text(current)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(self.preset.is_none(), "None").clicked() {
+                if widgets::choice(ui, self.preset.is_none(), RichText::new("None")).clicked() {
                     picked = Some(None);
                 }
                 for name in &self.presets {
-                    if ui.selectable_label(self.preset.as_ref() == Some(name), name).clicked() {
+                    if widgets::choice(ui, self.preset.as_ref() == Some(name), RichText::new(name)).clicked() {
                         picked = Some(Some(name.clone()));
                     }
                 }
@@ -1165,8 +1194,8 @@ impl App {
         }
         ui.separator();
         let reset_hint = "Bring back the confirmation before \"Apply to PipeWire\" and \"Disable EQ\".";
-        let reset = ui
-            .add_enabled(self.config.skip_restart_warning, Button::new("Reset dismissed warnings"))
+        let can_reset = self.config.skip_restart_warning;
+        let reset = widgets::raised(ui, can_reset, Button::new(widgets::label("Reset dismissed warnings", can_reset)))
             .on_hover_text(reset_hint)
             .on_disabled_hover_text(reset_hint);
         if reset.clicked() {
@@ -1175,50 +1204,42 @@ impl App {
         }
     }
 
-    /// A small status LED in a button's top-right corner.
-    fn paint_led(ui: &Ui, rect: Rect, color: Color32, glow: Color32) {
-        let dot = rect.right_top() + egui::vec2(-6.0, 6.0);
-        ui.painter().circle_filled(dot, 5.5, glow);
-        ui.painter().circle_filled(dot, 2.8, color);
-    }
-
     fn crossfeed_menu(&mut self, ui: &mut Ui) {
-        let cf = self.workspace.crossfeed;
-        // As tall as the other footer controls, and wide enough to clear the LED.
-        let button = Button::new(RichText::new("Crossfeed").size(11.0)).min_size(egui::vec2(82.0, 20.0));
-        let button = ui.add(button).on_hover_ui(tip(
+        // As tall as the other footer controls.
+        let size = egui::vec2(98.0, 24.0);
+        let button = widgets::led_button(ui, true, self.workspace.crossfeed.enabled, "Crossfeed", size).on_hover_ui(tip(
             "Crossfeed",
             "",
             "Blends each channel into the other, as speakers do, to ease hard panning. Cannot be previewed with the mono sine sweep.",
         ));
-        if cf.enabled {
-            Self::paint_led(ui, button.rect, theme::LED_GREEN, theme::LED_GLOW);
-        }
         let popup = egui::Popup::menu(&button)
             .align(egui::RectAlign::TOP_START)
+            .style(theme::popover)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         popup.show(|ui| {
-            ui.set_min_width(510.0);
+            // Feed label, 400 px of fader, and its readout.
+            ui.set_width(524.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
             let crossfeed = &mut self.workspace.crossfeed;
-            ui.checkbox(&mut crossfeed.enabled, "Enable crossfeed").on_hover_text("Takes effect on \"Apply to PipeWire\".");
-            ui.add_enabled_ui(crossfeed.enabled, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Feed").on_hover_text("Higher is a stronger blend and a narrower image.");
-                    // 400 px across a 12.0 dB span ≈ 3.3 px per 0.1 dB step; smart_aim off
-                    // stops egui from snapping the pointer to round .0 / .5 values.
-                    ui.spacing_mut().slider_width = 400.0;
-                    ui.add(
-                        egui::Slider::new(&mut crossfeed.feed_db, FEED_MIN..=FEED_MAX)
-                            .step_by(0.1)
-                            .smart_aim(false)
-                            .drag_value_speed(0.05)
-                            .fixed_decimals(1)
-                            .suffix(" dB"),
-                    );
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut crossfeed.enabled, "Enable crossfeed").on_hover_text("Takes effect on \"Apply to PipeWire\".");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("700 Hz low-pass · 260 µs delay").size(11.0).color(theme::TEXT_DIM));
                 });
             });
-            ui.label(RichText::new("700 Hz low-pass · 260 µs delay").size(11.0).color(theme::TEXT_DIM));
-            ui.separator();
+            ui.add_enabled_ui(crossfeed.enabled, |ui| {
+                if !ui.is_enabled() {
+                    ui.multiply_opacity(0.4);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Feed").color(theme::TEXT_DIM)).on_hover_text("Higher is a stronger blend and a narrower image.");
+                    // 400 px across a 12.0 dB span: ~3.3 px per 0.1 dB step.
+                    widgets::fader(ui, &mut crossfeed.feed_db, FEED_MIN..=FEED_MAX, 10.0, 400.0);
+                    num_field(ui, &mut crossfeed.feed_db, egui::vec2(76.0, 22.0), "dB", |n| format!("{n:.1}"), |d| {
+                        d.range(FEED_MIN..=FEED_MAX).speed(0.05).fixed_decimals(1)
+                    });
+                });
+            });
 
             const REFERENCES: [(&str, &str); 5] = [
                 ("-15.0 dB", "Minimum — lightest blend; same lower limit as BS2B"),
@@ -1227,40 +1248,27 @@ impl App {
                 ("-4.5 dB", "BS2B Default — distinct nearfield monitor feel; narrower, cohesive stage"),
                 ("-3.0 dB", "Maximum — heavy blend approaching mono; tames extreme 60s hard-panning"),
             ];
-            egui::Grid::new("crossfeed_ref")
-                .num_columns(2)
-                .spacing([14.0, 5.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Feed Level").size(10.5).color(theme::TEXT_DIM));
-                    ui.label(RichText::new("Reference & Subjective Effect").size(10.5).color(theme::TEXT_DIM));
-                    ui.end_row();
-
-                    for (level, desc) in REFERENCES {
-                        ui.label(RichText::new(level).monospace().size(11.0).color(theme::TEXT));
-                        ui.label(RichText::new(desc).size(11.0).color(theme::TEXT_DIM));
-                        ui.end_row();
+            // Painted rows, so the hairlines run the full width of the well.
+            widgets::well(ui, egui::Margin::ZERO, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut row = |level: RichText, desc: &str, last: bool| {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 25.0), Sense::hover());
+                    let layout = Layout::left_to_right(Align::Center);
+                    for (x, text) in [(10.0, level), (84.0, RichText::new(desc).size(11.0).color(theme::TEXT_MUTED))] {
+                        let cell = rect.with_min_x(rect.left() + x);
+                        ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(layout)).label(text);
                     }
-                });
-
-            ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(theme::SURFACE)
-                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
-                .corner_radius(egui::CornerRadius::same(5))
-                .inner_margin(egui::Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.label(RichText::new("Note:").strong().size(11.0).color(theme::WARN));
-                        ui.label(
-                            RichText::new("Crossfeed is applied in PipeWire only and is not audible during sweep preview.")
-                                .size(11.0)
-                                .color(theme::TEXT_DIM),
-                        );
-                    });
-                });
+                    if !last {
+                        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, theme::WELL_EDGE));
+                    }
+                };
+                for (i, (level, desc)) in REFERENCES.into_iter().enumerate() {
+                    row(RichText::new(level).monospace().size(11.0), desc, i + 1 == REFERENCES.len());
+                }
+            });
+            ui.label(
+                RichText::new("Applied in PipeWire only: not audible during the sweep preview.").size(11.0).color(theme::TEXT_DIM),
+            );
         });
     }
 
@@ -1268,20 +1276,24 @@ impl App {
 
     fn sweep_strip(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            // Left: the sweep preview, recessed into one module. Nothing here
-            // touches system audio; it only drives Otis's own test tone.
-            egui::Frame::new()
-                .fill(theme::WELL)
-                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(8, 5))
-                .show(ui, |ui| ui.horizontal(|ui| self.sweep_group(ui)));
+            // Left: the sweep preview. Nothing here touches system audio; it
+            // only drives Otis's own test tone.
+            self.sweep_group(ui);
+
+            // A hairline, 10 px clear on both sides, then the cursor: not part
+            // of the rack, since it also places new bands.
+            let pad = 10.0 - ui.spacing().item_spacing.x;
+            ui.add_space(pad);
+            let (line, _) = ui.allocate_exact_size(egui::vec2(1.0, 16.0), Sense::hover());
+            ui.painter().rect_filled(line, 0.0, theme::HAIRLINE);
+            ui.add_space(pad);
+            self.cursor_field(ui);
 
             // Right: growing the band list.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let can_add = self.workspace.bands.len() < MAX_BANDS;
-                let add = ui
-                    .add_enabled(can_add, Button::new("+  Add Band").min_size(egui::vec2(0.0, 26.0)))
+                let add = Button::new(widgets::label("+  Add Band", can_add)).min_size(egui::vec2(0.0, 26.0));
+                let add = widgets::raised(ui, can_add, add)
                     .on_hover_ui(tip("+ Add Band", "A", "A Peak band at the cursor frequency."))
                     .on_disabled_hover_ui(tip("+ Add Band", "A", "A Peak band at the cursor frequency."));
                 if add.clicked() {
@@ -1291,96 +1303,83 @@ impl App {
         });
     }
 
+    /// The cursor frequency. Always live, sweeping or not.
+    fn cursor_field(&mut self, ui: &mut Ui) {
+        let size = egui::vec2(170.0, 26.0);
+        let speed = self.cursor_hz * 0.004;
+        let format = |n: f64| format_hz(n).trim_end_matches(" Hz").to_string();
+        // Right to left, so the text stays on the right while it is typed.
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            let mut field = num_field_inset(ui, &mut self.cursor_hz, size, 10.0, "Hz", format, |d| {
+                d.range(FREQ_MIN..=FREQ_MAX).speed(speed)
+            });
+            wheel_adjust(ui, &mut field, &mut self.cursor_hz, Wheel::FREQ, FREQ_MIN..=FREQ_MAX);
+            field.on_hover_ui(tip("Cursor", "h / l", "Sweep frequency, and where new bands go. Click to type."));
+        });
+    }
+
     fn sweep_group(&mut self, ui: &mut Ui) {
         let online = self.device_online();
-        let label = if self.sweep { "Sweep On" } else { "Sweep Off" };
-        let mut button = Button::new(RichText::new(label).strong()).min_size(egui::vec2(114.0, 26.0));
-        if self.sweep {
-            button = button.fill(theme::SURFACE_ACTIVE);
-        }
-        let sweep_resp = ui.add_enabled(online, button).on_hover_ui(tip(
-            "Sweep",
-            "Space",
-            "A sine at the cursor, through your EQ. Listen for peaks and dips. Preview only.",
-        ));
-        let sweep_resp = sweep_resp.on_disabled_hover_ui(tip(
-            "Sweep",
-            "Space",
-            "A sine at the cursor, through your EQ. Listen for peaks and dips. Preview only.",
-        ));
-        if self.sweep {
-            Self::paint_led(ui, sweep_resp.rect, theme::LED_GREEN, theme::LED_GLOW);
-        }
-        if sweep_resp.clicked() {
+        const SWEEP_TIP: &str = "A sine at the cursor, through your EQ. Listen for peaks and dips. Preview only.";
+        let sweep = widgets::led_button(ui, online, self.sweep, "Sweep", egui::vec2(78.0, 26.0))
+            .on_hover_ui(tip("Sweep", "Space", SWEEP_TIP))
+            .on_disabled_hover_ui(tip("Sweep", "Space", SWEEP_TIP));
+        if sweep.clicked() {
             self.sweep = !self.sweep;
         }
-        // The rest stays usable while stopped (the Hz box moves the cursor,
-        // Bypass switches the graph) but steps back so it does not draw the eye.
-        if !self.sweep {
-            ui.multiply_opacity(0.45);
-        }
-        ui.label(RichText::new("Level").color(theme::TEXT_DIM));
-        ui.add(
-            egui::Slider::new(&mut self.level_db, dsp::LEVEL_MIN_DB..=dsp::LEVEL_CAP_DB)
-                .fixed_decimals(0)
-                .suffix(" dBFS"),
-        )
-        .on_hover_text("Sweep volume, capped at −6 dBFS. Keep it quiet but clear.");
+        ui.scope(|ui| {
+            theme::fade_disabled(ui, theme::RACK_OFF_ALPHA);
+            ui.add_enabled_ui(self.sweep, |ui| self.sweep_options(ui));
+        });
+    }
 
-        let mut hz = self.cursor_hz;
-        let hz_drag = DragValue::new(&mut hz)
-            .range(FREQ_MIN..=FREQ_MAX)
-            .speed(self.cursor_hz * 0.004)
-            .custom_formatter(|n, _| format_hz(n))
-            .custom_parser(|s| {
-                let clean = s.trim().replace([',', ' '], "");
-                let stripped = clean.strip_suffix("Hz").or_else(|| clean.strip_suffix("hz")).unwrap_or(&clean);
-                stripped.parse::<f64>().ok()
-            });
-        let hz_resp = ui
-            .scope(|ui| {
-                ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
-                ui.add_sized(egui::vec2(102.0, 24.0), hz_drag)
-            })
-            .inner
-            .on_hover_ui(tip("Cursor", "h / l", "Sweep frequency, and where new bands go. Click to type."));
-        if hz_resp.changed() {
-            self.cursor_hz = hz;
+    /// What only matters while the sweep runs; disabled and faded as one otherwise.
+    fn sweep_options(&mut self, ui: &mut Ui) {
+        let on = ui.is_enabled();
+        // Fixed width so the label swap does not shift the row.
+        let mut button = Button::new(widgets::label("Bypass", true));
+        if on && self.bypass {
+            button = Button::new(RichText::new("Bypassing").color(Color32::WHITE))
+                .fill(theme::OVERRIDE_FILL)
+                .stroke(egui::Stroke::new(1.0, theme::OVERRIDE_EDGE));
         }
-
-        // Fixed width so the label swap does not shift the row. Stays clickable
-        // while the sweep is stopped: it also switches the graph to the bypassed curve.
-        let label = if self.bypass { "Bypassing" } else { "Bypass" };
-        let bypass = ui
-            .add_enabled(online, Button::new(label).min_size(egui::vec2(92.0, 26.0)))
+        let bypass = widgets::raised(ui, on, button.min_size(egui::vec2(92.0, 26.0)))
             .on_hover_ui(tip("Bypass", "B", "Hear the sweep without EQ to compare. Preview only."))
-            .on_disabled_hover_ui(tip("Bypass", "B", "Hear the sweep without EQ to compare. Preview only."));
-        if self.bypass {
-            Self::paint_led(ui, bypass.rect, theme::LED_RED, theme::LED_RED_GLOW);
-        }
+            .on_disabled_hover_ui(tip("Bypass", "B", "Hear the sweep without EQ to compare. Needs Sweep on."));
         if bypass.clicked() {
             self.bypass = !self.bypass;
         }
+
+        ui.label(RichText::new("Level").color(theme::TEXT_DIM));
+        const LEVEL_TIP: &str = "Sweep volume, capped at −6 dBFS. Keep it quiet but clear.";
+        let range = dsp::LEVEL_MIN_DB as f64..=dsp::LEVEL_CAP_DB as f64;
+        let mut level = self.level_db as f64;
+        widgets::fader(ui, &mut level, range, 1.0, 120.0).on_hover_ui(tip("Level", "- / =", LEVEL_TIP));
+        // Plain text, wide enough for "-40 dBFS" so the row never shifts.
+        let (rect, readout) = ui.allocate_exact_size(egui::vec2(54.0, 22.0), Sense::hover());
+        paint_value(ui, rect.right_center(), &format!("{level:.0}"), "dBFS", theme::TEXT_MUTED, theme::TEXT_FAINT);
+        readout.on_hover_ui(tip("Level", "- / =", LEVEL_TIP));
+        self.level_db = level as f32;
     }
 
     /// Preamp: set once per preset, so it lives in the footer.
     fn preamp_group(&mut self, ui: &mut Ui) {
         let preamp = self.workspace.preamp_db();
-        ui.label(RichText::new("Preamp").size(11.0).color(theme::TEXT_DIM))
+        ui.label(RichText::new("Preamp").color(theme::TEXT_DIM))
             .on_hover_ui(tip("Preamp", "", "Lowers the overall level so boosts don't clip."));
-        let size = egui::vec2(80.0, 20.0);
+        let size = egui::vec2(84.0, 24.0);
         if self.workspace.auto_preamp {
             // Read-only: a recessed well instead of a draggable field.
             let (rect, well) = ui.allocate_exact_size(size, Sense::hover());
-            ui.painter().rect(rect, 5.0, theme::WELL, egui::Stroke::new(1.0, theme::HAIRLINE), egui::StrokeKind::Inside);
-            paint_number(ui, rect, &format_db(preamp), "dB");
+            ui.painter().rect(rect, theme::RADIUS, theme::WELL, egui::Stroke::new(1.0, theme::WELL_EDGE), egui::StrokeKind::Inside);
+            paint_number(ui, rect, NUM_INSET_PX, &format_db(preamp), "dB");
             well.on_hover_text("Overall level, applied ahead of the EQ bands. Auto is recommended.");
         } else {
             num_field(ui, &mut self.workspace.manual_preamp, size, "dB", format_db, |d| d.range(-30.0..=30.0).speed(0.1))
                 .on_hover_text("Overall level, applied ahead of the EQ bands. Auto is recommended.");
         }
         let mut auto = self.workspace.auto_preamp;
-        let toggle = ui.checkbox(&mut auto, RichText::new("Auto").size(11.0)).on_hover_ui(tip("Auto preamp", "", "Offsets the curve's highest peak, plus 0.2 dB, so nothing clips."));
+        let toggle = ui.checkbox(&mut auto, "Auto").on_hover_ui(tip("Auto preamp", "", "Offsets the curve's highest peak, plus 0.2 dB, so nothing clips."));
         if toggle.changed() {
             // Start manual adjustment from the value that was in effect.
             self.workspace.manual_preamp = preamp;
@@ -1389,24 +1388,6 @@ impl App {
     }
 
     // --- Zone 4: band table -------------------------------------------------------
-
-    /// A compact on/off pill, the audio-software take on a checkbox.
-    fn pill_toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
-        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(30.0, 16.0), Sense::click());
-        if response.clicked() {
-            *on = !*on;
-            response.mark_changed();
-        }
-        let t = ui.ctx().animate_bool_responsive(response.id, *on);
-        let track = theme::SURFACE_ACTIVE.lerp_to_gamma(theme::PILL_ON, t);
-        let edge = if response.hovered() { theme::ZERO_LINE } else { theme::HAIRLINE };
-        let radius = rect.height() / 2.0;
-        ui.painter().rect(rect, radius, track, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
-        let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
-        let knob = theme::TEXT_DIM.lerp_to_gamma(theme::TEXT, t);
-        ui.painter().circle_filled(egui::pos2(knob_x, rect.center().y), radius - 3.0, knob);
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    }
 
     fn band_table(&mut self, ui: &mut Ui) {
         let previous_hover = self.hovered_row.take();
@@ -1474,7 +1455,7 @@ impl App {
                 "Peak: bell boost or cut.\nShelf: tilts everything below (Low) or above (High).\n\
                  Pass: removes everything below (High) or above (Low).",
             ),
-            (4, "Gain", "Gain", "j / k", "Boost (+) or cut (−) in dB. Cuts need no preamp headroom."),
+            (4, "Gain", "Gain", "j / k  or  ↓ / ↑", "Boost (+) or cut (−) in dB. Cuts need no preamp headroom."),
             (5, "Q", "Q", "[ / ]", "Bandwidth. Around 0.7 is broad; 4 and up targets one narrow peak."),
         ];
         for (col, title, tip_title, key, tip_body) in HEADER_TIPS {
@@ -1486,32 +1467,22 @@ impl App {
         // of the right-aligned title.
         let sort_resp = ui
             .interact(cols[3], ui.scope_id().with("sort-by-freq"), Sense::click())
-            .on_hover_ui(tip("Frequency", "h / l", "Centre (Peak) or corner (Shelf, Pass). Click to sort."))
+            .on_hover_ui(tip("Frequency", "h / l  or  ← / →", "Centre (Peak) or corner (Shelf, Pass). Click to sort."))
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let sort_color = if sort_resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
         let glyph_x = header_text(ui, 3, "Freq", sort_color).left() - 8.0;
         let mid = cols[3].center().y;
-        for dir in [-1.0f32, 1.0] {
-            let tip = egui::pos2(glyph_x, mid + dir * 5.0);
-            let base = mid + dir * 1.5;
-            ui.painter().add(egui::Shape::convex_polygon(
-                vec![tip, egui::pos2(glyph_x - 3.0, base), egui::pos2(glyph_x + 3.0, base)],
-                sort_color,
-                egui::Stroke::NONE,
-            ));
+        for down in [false, true] {
+            let y = mid + if down { 3.0 } else { -3.0 };
+            widgets::chevron(ui.painter(), egui::pos2(glyph_x, y), 3.0, down, sort_color);
         }
         let sort = sort_resp.clicked();
         ui.painter().hline(header.x_range(), header.bottom(), egui::Stroke::new(1.0, theme::HAIRLINE));
 
         if self.workspace.bands.is_empty() {
-            ui.add_space(18.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No bands yet").color(theme::TEXT_DIM));
-                ui.label(
-                    RichText::new("Press Space to play the sweep tone, move it with h / l, and press A where it sounds too loud or too quiet.")
-                        .color(theme::TEXT_DIM),
-                );
-            });
+            let top = ui.available_rect_before_wrap().center_top() + egui::vec2(0.0, 18.0);
+            let font = egui::FontId::proportional(18.0);
+            ui.painter().text(top, egui::Align2::CENTER_TOP, "No Bands", font, theme::TEXT_DIM);
             return;
         }
 
@@ -1526,15 +1497,16 @@ impl App {
                 if row_hovered {
                     self.hovered_row = Some(i);
                 }
+                // So does hovering its node on the graph.
+                let row_hovered = row_hovered || self.plot.hovered_node == Some(i);
                 let fill = match (is_selected, row_hovered) {
                     (true, _) => theme::ROW_SELECTED,
                     (false, true) => theme::ROW_HOVER,
                     _ => Color32::TRANSPARENT,
                 };
-                ui.painter().rect_filled(row, 5.0, fill);
+                ui.painter().rect_filled(row, theme::RADIUS, fill);
                 if is_selected {
-                    let bar = Rect::from_min_size(row.min, egui::vec2(3.0, row.height())).shrink2(egui::vec2(0.0, 7.0));
-                    ui.painter().rect_filled(bar, 1.5, theme::ACCENT);
+                    widgets::accent_bar(ui.painter(), row, 3.0);
                 }
                 if row_response.clicked() {
                     select = Some(i);
@@ -1544,11 +1516,15 @@ impl App {
                 }
                 let cols = columns(row);
                 // A disabled band stays editable, but the whole row reads as
-                // inactive; only its pill stays at full strength.
+                // inactive; only its LED stays at full strength.
                 let opacity = if band.enabled { 1.0 } else { 0.4 };
                 let mut edited = false;
 
-                let number_color = if is_selected { theme::TEXT } else { theme::TEXT_DIM };
+                let number_color = match (is_selected, row_hovered) {
+                    (true, _) => theme::TEXT,
+                    (false, true) => theme::TEXT_MUTED,
+                    _ => theme::TEXT_DIM,
+                };
                 ui.painter().text(
                     cols[0].center(),
                     egui::Align2::CENTER_CENTER,
@@ -1557,17 +1533,25 @@ impl App {
                     number_color.gamma_multiply(opacity),
                 );
 
-                // Centred on an exact rect: a left-to-right cell would pin it left.
-                let pill = Rect::from_center_size(cols[1].center(), egui::vec2(30.0, 16.0));
-                let mut c = cell(ui, pill, 1, (i, 1));
-                Self::pill_toggle(&mut c, &mut band.enabled)
-                    .on_hover_text("On / Off (M)");
+                // The whole cell is the target, not just the small LED.
+                let on_resp = ui
+                    .interact(cols[1], ui.scope_id().with(("on", i)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if on_resp.clicked() {
+                    band.enabled = !band.enabled;
+                }
+                let unlit = if on_resp.hovered() { theme::LED_OFF_HOVER } else { theme::LED_OFF };
+                widgets::led(ui.painter(), cols[1].center(), band.enabled, unlit);
+                on_resp.on_hover_text("On / Off (M)");
 
                 let mut c = cell(ui, cols[2], 2, (i, 2));
                 c.multiply_opacity(opacity);
-                ComboBox::from_id_salt(("type", i)).width(cols[2].width()).selected_text(band.kind.name()).show_ui(&mut c, |ui| {
+                widgets::combo(("type", i), cols[2].width()).selected_text(band.kind.name()).show_ui(&mut c, |ui| {
                     for kind in FilterType::ALL {
-                        edited |= ui.selectable_value(&mut band.kind, kind, kind.name()).changed();
+                        if widgets::choice(ui, band.kind == kind, RichText::new(kind.name())).clicked() && band.kind != kind {
+                            band.kind = kind;
+                            edited = true;
+                        }
                     }
                 });
 
@@ -1586,6 +1570,9 @@ impl App {
                 let has_gain = band.kind.has_gain();
                 edited |= c
                     .add_enabled_ui(has_gain, |c| {
+                        if !has_gain {
+                            c.multiply_opacity(0.4);
+                        }
                         let mut r = num_field(c, &mut band.gain, field(4), "dB", format_db, |d| d.range(-30.0..=30.0).speed(0.05));
                         if has_gain {
                             wheel_adjust(c, &mut r, &mut band.gain, Wheel::GAIN, -30.0..=30.0);
@@ -1614,10 +1601,7 @@ impl App {
                     (false, true) => theme::TEXT_DIM.lerp_to_gamma(theme::TEXT, 0.45),
                     (false, false) => theme::TEXT_DIM,
                 };
-                let (mid, arm) = (del_rect.center(), 3.5);
-                let stroke = egui::Stroke::new(1.5, del_color);
-                ui.painter().line_segment([mid - egui::vec2(arm, arm), mid + egui::vec2(arm, arm)], stroke);
-                ui.painter().line_segment([mid + egui::vec2(-arm, arm), mid + egui::vec2(arm, -arm)], stroke);
+                widgets::cross(ui.painter(), del_rect.center(), 3.5, egui::Stroke::new(theme::GLYPH_W, del_color));
                 if del_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Delete (D) · Ctrl+Z undoes").clicked() {
                     delete = Some(i);
                 }
@@ -1649,21 +1633,21 @@ impl App {
     // --- Footer: preamp, crossfeed, transient feedback, shortcut reference ------
 
     fn footer_bar(&mut self, ui: &mut Ui) {
-        // The default 24 px control height would override the 20 px min sizes.
-        ui.spacing_mut().interact_size.y = 20.0;
-        ui.spacing_mut().button_padding.y = 2.0;
+        // Inset like the rule under the table header, to close the table off.
+        let top = ui.max_rect().top() - f32::from(FOOTER_PAD) + 0.5;
+        ui.painter().hline(ui.max_rect().x_range(), top, egui::Stroke::new(1.0, theme::HAIRLINE));
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
             self.preamp_group(ui);
-            ui.separator();
+            ui.add_space(8.0);
             self.crossfeed_menu(ui);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let help = Button::new(RichText::new("?").size(11.0).color(theme::TEXT_DIM)).min_size(egui::vec2(22.0, 20.0));
-                let help = ui.add(help).on_hover_text("Keyboard shortcuts");
+                let help = Button::new("?").min_size(egui::vec2(28.0, 0.0));
+                let help = widgets::raised(ui, true, help).on_hover_text("Keyboard shortcuts");
                 egui::Popup::menu(&help)
                     .id(shortcuts_popup_id())
                     .align(egui::RectAlign::TOP_END)
+                    .style(theme::popover)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(Self::shortcuts);
 
@@ -1689,7 +1673,8 @@ impl App {
         type Row = (&'static str, &'static [&'static [&'static str]]);
         const SWEEP: &[Row] = &[
             ("Play / stop", &[&["Space"]]),
-            ("Move cursor down / up", &[&["h"], &["l"]]),
+            ("Move cursor", &[&["h"], &["l"], &["←"], &["→"]]),
+            ("Level down / up", &[&["-"], &["="]]),
             ("Bypass EQ in preview", &[&["b"]]),
         ];
         const BANDS: &[Row] = &[
@@ -1700,8 +1685,8 @@ impl App {
         ];
         const HISTORY: &[Row] = &[("Undo", &[&["Ctrl", "Z"]]), ("Redo", &[&["Ctrl", "Shift", "Z"]])];
         const BAND: &[Row] = &[
-            ("Frequency down / up", &[&["h"], &["l"]]),
-            ("Gain down / up", &[&["j"], &["k"]]),
+            ("Frequency", &[&["h"], &["l"], &["←"], &["→"]]),
+            ("Gain", &[&["j"], &["k"], &["↓"], &["↑"]]),
             ("Q wider / narrower", &[&["["], &["]"]]),
             ("Mute / unmute", &[&["m"]]),
             ("Adjust value under pointer", &[&["Scroll"]]),
@@ -1711,15 +1696,6 @@ impl App {
         const STEPS: &[Row] = &[("Coarse steps", &[&["Shift"]]), ("Fine steps", &[&["Alt"]])];
         const COL_W: f32 = 250.0;
 
-        // Painted at an exact size: the menu's justified layout would
-        // otherwise stretch a framed label across the whole row.
-        let keycap = |ui: &mut Ui, key: &str| {
-            let galley = ui.painter().layout_no_wrap(key.into(), egui::FontId::monospace(11.0), theme::TEXT);
-            let size = egui::vec2((galley.size().x + 10.0).max(20.0), 18.0);
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            ui.painter().rect(rect, 4.0, theme::SURFACE_ACTIVE, egui::Stroke::new(1.0, theme::ZERO_LINE), egui::StrokeKind::Inside);
-            ui.painter().galley(rect.center() - galley.size() / 2.0, galley, theme::TEXT);
-        };
         let joiner = |ui: &mut Ui, text: &str| {
             let galley = ui.painter().layout_no_wrap(text.into(), egui::FontId::proportional(10.5), theme::TEXT_DIM);
             let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
@@ -1737,13 +1713,14 @@ impl App {
                         // Right to left, so everything goes in reverse.
                         for (n, combo) in keys.iter().rev().enumerate() {
                             if n > 0 {
-                                joiner(ui, "/");
+                                // Four keys are two pairs: letters or arrows.
+                                joiner(ui, if n == 2 { "or" } else { "/" });
                             }
                             for (m, key) in combo.iter().rev().enumerate() {
                                 if m > 0 {
                                     joiner(ui, "+");
                                 }
-                                keycap(ui, key);
+                                widgets::key(ui, key);
                             }
                         }
                     });
@@ -1784,14 +1761,14 @@ impl App {
         egui::Frame::new()
             .fill(theme::GRAPH_BG)
             .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
-            .corner_radius(egui::CornerRadius::same(6))
+            .corner_radius(egui::CornerRadius::same(theme::PANEL_RADIUS))
             .show(ui, |ui| {
                 let view = graph::View {
                     workspace: &self.workspace,
                     selected: self.selected,
                     linked_hover: self.hovered_row,
                     cursor_hz: self.cursor_hz,
-                    bypass: self.bypass,
+                    bypass: self.sweep && self.bypass,
                 };
                 match graph::show(ui, &view, &mut self.plot) {
                     Some(graph::Event::SelectBand(i)) => self.select(i),
@@ -1808,145 +1785,144 @@ impl App {
     fn show_modal(&mut self, ctx: &egui::Context) {
         let Some(mut modal) = self.modal.take() else { return };
         let mut close = false;
-        let response = egui::Modal::new(egui::Id::unique("otis-modal")).show(ctx, |ui| {
-            ui.set_max_width(420.0);
-            match &mut modal {
-                Modal::ConfirmRestart { action, dont_show_again } => {
-                    let writes = *action == RestartAction::Apply && self.wants_eq();
-                    ui.heading(match (*action, writes) {
+        let dialog = egui::Modal::new(egui::Id::unique("otis-modal"))
+            .frame(widgets::dialog_frame())
+            .backdrop_color(Color32::from_black_alpha(150));
+        let button = |ui: &mut Ui, text: &str| widgets::raised(ui, true, Button::new(text)).clicked();
+        let dim = |text: &str| RichText::new(text).color(theme::TEXT_DIM);
+        let response = dialog.show(ctx, |ui| match &mut modal {
+            Modal::ConfirmRestart { action, dont_show_again } => {
+                let writes = *action == RestartAction::Apply && self.wants_eq();
+                close |= widgets::dialog_header(
+                    ui,
+                    match (*action, writes) {
                         (RestartAction::Apply, true) => "Apply this EQ to PipeWire?",
                         (RestartAction::Apply, false) => "Remove the EQ from PipeWire?",
                         (RestartAction::Disable, _) => "Disable the EQ?",
                         (RestartAction::Restart, _) => "Restart PipeWire?",
-                    });
-                    ui.label("Otis will:");
+                    },
+                );
+                widgets::dialog_body(ui, |ui| {
                     self.restart_plan(ui, *action);
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(Self::restart_warning(*action)).color(theme::WARN));
+                    ui.label(Self::restart_warning(*action));
                     if *action != RestartAction::Restart {
                         ui.checkbox(dont_show_again, "Don't ask again")
                             .on_hover_text("Re-enable with \"Reset dismissed warnings\" in Preferences.");
                     }
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        let confirm = match action {
-                            RestartAction::Restart => "Restart",
-                            _ if writes => "Write Config & Restart",
-                            _ => "Delete Config & Restart",
-                        };
-                        let confirm = Button::new(RichText::new(confirm).strong().color(theme::ON_ACCENT)).fill(theme::ACCENT);
-                        if ui.add(confirm).clicked() {
-                            if *dont_show_again {
-                                self.config.skip_restart_warning = true;
-                                let _ = self.config.save();
-                            }
-                            self.restart(*action);
-                            close = true;
+                });
+                widgets::dialog_actions(ui, |ui| {
+                    let confirm = match action {
+                        RestartAction::Restart => "Restart",
+                        _ if writes => "Write Config & Restart",
+                        _ => "Delete Config & Restart",
+                    };
+                    if widgets::primary(ui, true, confirm).clicked() {
+                        if *dont_show_again {
+                            self.config.skip_restart_warning = true;
+                            let _ = self.config.save();
                         }
-                        close |= ui.button("Cancel").clicked();
-                    });
-                }
-                Modal::Unsaved(pending) => {
-                    ui.heading("Unsaved changes");
-                    let what = match &self.preset {
-                        Some(name) => format!("Your edits to \"{name}\" have not been saved"),
-                        None => "These bands have not been saved as a preset".to_string(),
-                    };
-                    let why = match pending {
-                        Pending::Device(_) => "switching outputs loads the preset that output uses.",
-                        _ => "loading another preset replaces the workspace.",
-                    };
-                    let save_label = if self.preset.is_some() { "Save" } else { "Save As…" };
+                        self.restart(*action);
+                        close = true;
+                    }
+                    close |= button(ui, "Cancel");
+                });
+            }
+            Modal::Unsaved(pending) => {
+                close |= widgets::dialog_header(ui, "Unsaved changes");
+                let what = match &self.preset {
+                    Some(name) => format!("Your edits to \"{name}\" have not been saved"),
+                    None => "These bands have not been saved as a preset".to_string(),
+                };
+                let why = match pending {
+                    Pending::Device(_) => "switching outputs loads the preset that output uses.",
+                    _ => "loading another preset replaces the workspace.",
+                };
+                let save_label = if self.preset.is_some() { "Save" } else { "Save As…" };
+                widgets::dialog_body(ui, |ui| {
                     ui.label(format!("{what}, and {why} Choose \"{save_label}\" to keep them or \"Discard\" to drop them."));
-                    ui.label(
-                        RichText::new("Discarding cannot be undone. The EQ running in PipeWire is not affected either way.")
-                            .color(theme::TEXT_DIM),
-                    );
-                    ui.horizontal(|ui| {
-                        let save = ui.button(save_label).clicked();
-                        let discard = ui.button("Discard").clicked();
-                        close = save || discard || ui.button("Cancel").clicked();
-                        if save || discard {
-                            let Modal::Unsaved(pending) = std::mem::replace(&mut modal, Modal::Error(String::new())) else {
-                                unreachable!()
-                            };
-                            if save { self.save(Some(pending)) } else { self.switch(pending) }
-                        }
-                    });
-                }
-                Modal::UnsavedApply => {
-                    let name = self.preset.clone().unwrap_or_else(|| "this preset".into());
-                    ui.heading(format!("Save changes to \"{name}\" first?"));
+                    ui.label(dim("Discarding cannot be undone. The EQ running in PipeWire is not affected either way."));
+                });
+                widgets::dialog_actions(ui, |ui| {
+                    let save = widgets::primary(ui, true, save_label).clicked();
+                    let discard = button(ui, "Discard");
+                    close |= save || discard || button(ui, "Cancel");
+                    if save || discard {
+                        let Modal::Unsaved(pending) = std::mem::replace(&mut modal, Modal::Error(String::new())) else {
+                            unreachable!()
+                        };
+                        if save { self.save(Some(pending)) } else { self.switch(pending) }
+                    }
+                });
+            }
+            Modal::UnsavedApply => {
+                let name = self.preset.clone().unwrap_or_else(|| "this preset".into());
+                close |= widgets::dialog_header(ui, &format!("Save changes to \"{name}\" first?"));
+                widgets::dialog_body(ui, |ui| {
                     ui.label(
                         "\"Apply to PipeWire\" writes exactly what you see, saved or not. But Otis remembers this \
                          output by preset name, and the hot-swap daemon and tray reload the saved preset file.",
                     );
-                    ui.label(
-                        RichText::new(
-                            "With \"Apply Without Saving\", the next device reconnect or tray switch will quietly \
-                             revert to the saved version.",
-                        )
-                        .color(theme::TEXT_DIM),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button("Save & Apply").clicked() {
-                            close = true;
-                            if self.save_as(&name) {
-                                self.proceed_restart(RestartAction::Apply);
-                            }
-                        }
-                        if ui.button("Apply Without Saving").clicked() {
-                            close = true;
+                    ui.label(dim(
+                        "With \"Apply Without Saving\", the next device reconnect or tray switch will quietly \
+                         revert to the saved version.",
+                    ));
+                });
+                widgets::dialog_actions(ui, |ui| {
+                    if widgets::primary(ui, true, "Save & Apply").clicked() {
+                        close = true;
+                        if self.save_as(&name) {
                             self.proceed_restart(RestartAction::Apply);
                         }
-                        close |= ui.button("Cancel").clicked();
-                    });
-                }
-                Modal::SaveAs { name, then } => {
-                    let applying = matches!(then, Some(Pending::Apply));
-                    ui.heading(if applying { "Name this preset to apply it" } else { "Save preset as" });
-                    ui.label(
-                        RichText::new(if applying {
-                            "Every applied EQ belongs to a named preset, so Otis (and the hot-swap daemon) \
-                             know which EQ this output uses."
-                        } else {
-                            "Saved as an Equalizer APO text file in ~/.config/otis/presets/, readable by other EQ tools."
-                        })
-                        .color(theme::TEXT_DIM),
-                    );
-                    let field = ui.add(egui::TextEdit::singleline(name).hint_text("Preset name").desired_width(300.0));
-                    field.request_focus();
+                    }
+                    if button(ui, "Apply Without Saving") {
+                        close = true;
+                        self.proceed_restart(RestartAction::Apply);
+                    }
+                    close |= button(ui, "Cancel");
+                });
+            }
+            Modal::SaveAs { name, then } => {
+                let applying = matches!(then, Some(Pending::Apply));
+                close |= widgets::dialog_header(ui, if applying { "Name this preset to apply it" } else { "Save preset as" });
+                let clean = widgets::dialog_body(ui, |ui| {
+                    ui.label(dim(if applying {
+                        "Every applied EQ belongs to a named preset, so Otis (and the hot-swap daemon) \
+                         know which EQ this output uses."
+                    } else {
+                        "Saved as an Equalizer APO text file in ~/.config/otis/presets/, readable by other EQ tools."
+                    }));
+                    theme::wells(ui);
+                    let field = egui::TextEdit::singleline(name).hint_text("Preset name").desired_width(f32::INFINITY);
+                    ui.add(field).request_focus();
                     let clean = store::sanitize_name(name);
                     if self.presets.contains(&clean) {
-                        ui.label(
-                            RichText::new(format!("A preset named \"{clean}\" already exists. Saving replaces it."))
-                                .color(theme::WARN),
-                        );
+                        ui.label(format!("A preset named \"{clean}\" already exists. Saving replaces it."));
                     }
-                    ui.horizontal(|ui| {
-                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                        let label = if applying { "Save & Apply" } else { "Save" };
-                        let save = ui.add_enabled(!clean.is_empty(), Button::new(label)).clicked() || (enter && !clean.is_empty());
-                        if save && self.save_as(&clean) {
-                            if let Some(pending) = then.take() {
-                                self.switch(pending);
-                            }
-                            close = true;
+                    clean
+                });
+                widgets::dialog_actions(ui, |ui| {
+                    let valid = !clean.is_empty();
+                    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                    let label = if applying { "Save & Apply" } else { "Save" };
+                    let save = widgets::primary(ui, valid, label).clicked() || (enter && valid);
+                    if save && self.save_as(&clean) {
+                        if let Some(pending) = then.take() {
+                            self.switch(pending);
                         }
-                        close |= ui.button("Cancel").clicked();
-                    });
-                }
-                Modal::Preferences => {
-                    ui.heading("Preferences");
-                    self.preferences(ui);
-                    ui.add_space(2.0);
-                    close = ui.button("Close").clicked();
-                }
-                Modal::Error(message) => {
-                    ui.heading("Something went wrong");
-                    ui.label(RichText::new(message.as_str()).color(theme::TEXT));
-                    close = ui.button("Close").clicked();
-                }
+                        close = true;
+                    }
+                    close |= button(ui, "Cancel");
+                });
+            }
+            Modal::Preferences => {
+                close |= widgets::dialog_header(ui, "Preferences");
+                widgets::dialog_body(ui, |ui| self.preferences(ui));
+                widgets::dialog_actions(ui, |ui| close |= button(ui, "Close"));
+            }
+            Modal::Error(message) => {
+                close |= widgets::dialog_header(ui, "Something went wrong");
+                widgets::dialog_body(ui, |ui| ui.label(message.as_str()));
+                widgets::dialog_actions(ui, |ui| close |= button(ui, "Close"));
             }
         });
         close |= response.should_close();
@@ -1971,6 +1947,8 @@ impl eframe::App for App {
             self.selected = None;
         }
 
+        // Room for the title bar, which floats in its own layer (see below).
+        egui::Panel::top("title").exact_size(chrome::TITLE_H).frame(egui::Frame::new()).show_separator_line(false).show(ui, |_| {});
         let frame = egui::Frame::new().fill(theme::WINDOW_BG).inner_margin(egui::Margin::symmetric(12, 8));
         egui::Panel::top("routing").frame(frame).show_separator_line(false).show(ui, |ui| {
             self.top_bar(ui);
@@ -1978,8 +1956,9 @@ impl eframe::App for App {
                 ui.label(RichText::new(problem).color(theme::DANGER));
             }
         });
-        let footer_frame = egui::Frame::new().fill(theme::GRAPH_BG).inner_margin(egui::Margin::symmetric(12, 5));
-        egui::Panel::bottom("footer").frame(footer_frame).show_separator_line(true).show(ui, |ui| {
+        // Mirrors the routing bar at the top.
+        let footer_frame = frame.inner_margin(egui::Margin::symmetric(12, FOOTER_PAD));
+        egui::Panel::bottom("footer").frame(footer_frame).show_separator_line(false).show(ui, |ui| {
             self.footer_bar(ui);
         });
         // Graph and sweep strip share one resizable panel whose handle sits
@@ -2010,6 +1989,8 @@ impl eframe::App for App {
             .show(ui, |ui| self.band_table(ui));
 
         self.show_modal(&ctx);
+        self.chrome.title_bar(&ctx, self.modal.is_some());
+        self.chrome.finish(&ctx);
         self.track_history(&ctx);
         self.drive_preview(&ctx);
 
@@ -2021,6 +2002,10 @@ impl eframe::App for App {
                 }
             });
         }
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.chrome.filter_input(ctx, raw_input);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -4,6 +4,7 @@
 //! daemon (`otis --daemon`).
 
 mod app;
+mod chrome;
 mod daemon;
 mod dsp;
 mod graph;
@@ -15,6 +16,7 @@ mod pwconf;
 mod store;
 mod system;
 mod theme;
+mod widgets;
 
 const HELP: &str = "\
 Otis: parametric EQ and manual headphone tuner for PipeWire

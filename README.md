@@ -44,8 +44,9 @@ you chose, so headphone EQ never leaks onto your speakers.
 - Up to 32 bands: peak, shelf, low/high pass
 - Auto preamp to keep the curve below 0 dBFS
 - Optional crossfeed
-- Keyboard-first: `h` `j` `k` `l` to move and adjust, `a` to add a band,
-  `Space` to sweep, `b` to bypass
+- Keyboard-first: `h` `j` `k` `l` or the arrow keys to move and adjust,
+  `a` to add a band, `Space` to sweep, `-` `=` for sweep level,
+  `b` to bypass
 - Presets are plain Equalizer APO text, so AutoEQ and Squiglink files import
   directly
 - Optional `otis --daemon` that rewrites the config when you switch output

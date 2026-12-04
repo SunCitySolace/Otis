@@ -20,13 +20,13 @@ pub fn install(ctx: &egui::Context) {
     ));
 }
 
-/// Mark and wordmark side by side, for the toolbar.
+/// Mark and wordmark side by side, for the title bar.
 pub fn lockup(ui: &mut Ui) {
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.x = 7.0;
-        mark(ui, 20.0, theme::BRAND);
-        let font = FontId::new(19.0, FontFamily::Name(WORDMARK_FAMILY.into()));
-        ui.add(egui::Label::new(RichText::new("Otis").font(font).color(theme::BRAND)).selectable(false));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        mark(ui, 15.0, theme::TEXT);
+        let font = FontId::new(14.0, FontFamily::Name(WORDMARK_FAMILY.into()));
+        ui.add(egui::Label::new(RichText::new("Otis").font(font).color(theme::TEXT)).selectable(false));
     });
 }
 
