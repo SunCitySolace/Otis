@@ -16,6 +16,8 @@ pub const TEXT: Color32 = Color32::from_rgb(0xed, 0xed, 0xf0);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8c, 0x8c, 0x96);
 pub const ACCENT: Color32 = Color32::from_rgb(0xe4, 0xe4, 0xe8);
 pub const ON_ACCENT: Color32 = Color32::from_rgb(0x12, 0x12, 0x14);
+/// The logo's own cream, reserved for the brand lockup.
+pub const BRAND: Color32 = Color32::from_rgb(0xf8, 0xf0, 0xdf);
 /// Hi-Res Gold, reserved strictly for the graph sweep/frequency cursor.
 pub const CURSOR: Color32 = Color32::from_rgb(0xe2, 0xb8, 0x57);
 /// Hardware LED green for active "On" indicators (Crossfeed, Sweep On).

@@ -2,6 +2,7 @@
 
 use crate::store;
 use std::fs::{self, File};
+use std::path::Path;
 use std::process::Command;
 
 /// Units that may make up the user's PipeWire stack.
@@ -50,6 +51,14 @@ pub fn restart_pipewire() -> Result<(), String> {
     systemctl(&args).map(drop)
 }
 
+/// Open `dir` in the desktop's file manager, creating it first if missing.
+/// Blocks until `xdg-open` returns, so call it off the UI thread.
+pub fn open_folder(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let status = Command::new("xdg-open").arg(dir).status().map_err(|e| format!("could not run xdg-open: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("xdg-open failed ({status})")) }
+}
+
 pub fn daemon_enabled() -> bool {
     Command::new("systemctl")
         .args(["--user", "is-enabled", "--quiet", DAEMON_UNIT])
@@ -66,7 +75,7 @@ pub fn set_daemon_enabled(enable: bool) -> Result<(), String> {
         return systemctl(&["disable", "--now", DAEMON_UNIT]).map(drop);
     }
     let user_unit = store::config_home().join("systemd/user").join(DAEMON_UNIT);
-    if !std::path::Path::new(PACKAGED_UNIT).exists() {
+    if !Path::new(PACKAGED_UNIT).exists() {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let unit = UNIT_TEMPLATE.replace("/usr/bin/otis", &exe.to_string_lossy());
         fs::create_dir_all(user_unit.parent().unwrap()).map_err(|e| e.to_string())?;

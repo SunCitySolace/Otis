@@ -16,8 +16,8 @@ and Otis writes a single file:
     ~/.config/pipewire/pipewire.conf.d/99-otis-eq.conf
 
 From then on PipeWire's built-in `param_eq` does all the processing. Close
-Otis; your EQ stays. Press **Disable EQ** (or delete the file and restart
-PipeWire) and it's gone.
+Otis; your EQ stays. Choose **Disable EQ** from the menu (or delete the file
+and restart PipeWire) and it's gone.
 
 ## Workflow
 

@@ -7,6 +7,7 @@ mod app;
 mod daemon;
 mod dsp;
 mod graph;
+mod logo;
 mod model;
 mod preset;
 mod pw;

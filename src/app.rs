@@ -1,4 +1,4 @@
-//! The tuning GUI: one window, four stacked zones plus a slim shortcut footer.
+//! The tuning GUI: one window, four stacked zones plus a slim footer.
 
 use crate::dsp::{self, PreviewParams};
 use crate::graph::{self, format_hz};
@@ -6,7 +6,7 @@ use crate::model::{Band, FEED_MAX, FEED_MIN, FREQ_MAX, FREQ_MIN, FilterType, MAX
 use crate::pw::{self, Graph};
 use crate::pwconf::{self, SINK_NAME};
 use crate::store::{self, Config, Devices, State};
-use crate::{preset, system, theme};
+use crate::{logo, preset, system, theme};
 use eframe::egui::{self, Align, Button, Color32, ComboBox, DragValue, Key, Layout, Rect, RichText, Sense, Ui};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ const UNDO_SETTLE: Duration = Duration::from_millis(400);
 const RESTART_SETTLE: Duration = Duration::from_secs(4);
 /// The stream is paused this long after Sweep Off, once the fade has played.
 const PAUSE_DELAY: Duration = Duration::from_millis(150);
-/// How long transient Apply / Disable confirmation stays visible in the footer.
+/// How long transient Apply / Disable / Restart confirmation stays visible in the footer.
 const FLASH_DURATION: Duration = Duration::from_secs(3);
 /// The graph can never be dragged shorter than this…
 const MIN_GRAPH_H: f32 = 220.0;
@@ -178,6 +178,14 @@ fn tip<'a>(title: &'a str, key: &'a str, body: &'a str) -> impl FnOnce(&mut Ui) 
     }
 }
 
+/// A tooltip for a main menu item, enabled or not: beside the menu, so it
+/// never covers the neighbouring items.
+fn menu_tip(item: &egui::Response, contents: impl FnOnce(&mut Ui)) {
+    let mut tooltip = if item.enabled() { egui::Tooltip::for_enabled(item) } else { egui::Tooltip::for_disabled(item) };
+    tooltip.popup = tooltip.popup.align(egui::RectAlign::LEFT_START);
+    tooltip.gap(12.0).show(contents);
+}
+
 /// The keyboard reference popover; shortcuts stay live while it is open.
 fn shortcuts_popup_id() -> egui::Id {
     egui::Id::unique("otis-shortcuts")
@@ -199,6 +207,8 @@ pub fn run() -> eframe::Result {
 enum RestartAction {
     Apply,
     Disable,
+    /// Restart the services only; the config file is left alone.
+    Restart,
 }
 
 /// A switch that discards the workspace, held back while it has unsaved edits.
@@ -214,6 +224,7 @@ enum Modal {
     Unsaved(Pending),
     UnsavedApply,
     SaveAs { name: String, then: Option<Pending> },
+    Preferences,
     Error(String),
 }
 
@@ -231,6 +242,9 @@ struct App {
     presets: Vec<String>,
     daemon_enabled: bool,
     active_units: Vec<String>,
+    /// Whether the generated config is on disk. Cached so that no frame does
+    /// I/O: refreshed after each restart and when the main menu opens.
+    config_exists: bool,
 
     /// Selected hardware sink (`node.name`).
     device: Option<String>,
@@ -265,6 +279,8 @@ struct App {
     /// Make Otis EQ the default sink once the applied node shows up.
     want_default: bool,
     import_rx: Option<Receiver<Option<PathBuf>>>,
+    /// Delivers an error if the file manager could not be opened.
+    folder_rx: Option<Receiver<String>>,
     drop_focus: bool,
     _lock: system::GuiLock,
 }
@@ -272,6 +288,7 @@ struct App {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         theme::apply(ctx);
+        logo::install(ctx);
         let repaint = ctx.clone();
         let state = State::load().unwrap_or_default();
         let mut app = App {
@@ -286,6 +303,7 @@ impl App {
             presets: store::list_presets(),
             daemon_enabled: system::daemon_enabled(),
             active_units: system::active_units(),
+            config_exists: pwconf::exists(),
             device: state.device,
             preset: None,
             workspace: Workspace::default(),
@@ -310,6 +328,7 @@ impl App {
             flash: None,
             want_default: false,
             import_rx: None,
+            folder_rx: None,
             drop_focus: false,
             _lock: system::GuiLock::acquire(),
         };
@@ -653,10 +672,18 @@ impl App {
             self.restart_rx = None;
             let outcome = self.restarting.take();
             self.active_units = system::active_units();
+            self.config_exists = pwconf::exists();
             match result {
                 Ok(()) => {
-                    let msg = if matches!(outcome, Some((_, true))) { "Applied to PipeWire" } else { "EQ disabled" };
+                    let msg = match outcome {
+                        Some((RestartAction::Restart, _)) => "PipeWire restarted",
+                        Some((_, true)) => "Applied to PipeWire",
+                        _ => "EQ disabled",
+                    };
                     self.flash = Some((msg, Instant::now()));
+                }
+                Err(e) if matches!(outcome, Some((RestartAction::Restart, _))) => {
+                    self.modal = Some(Modal::Error(format!("PipeWire could not be restarted:\n\n{e}")));
                 }
                 Err(e) => {
                     self.want_default = false;
@@ -689,6 +716,10 @@ impl App {
             if let Some(path) = path {
                 self.import(path);
             }
+        }
+        if let Some(error) = self.folder_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.folder_rx = None;
+            self.modal = Some(Modal::Error(error));
         }
         let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
         if let Some(path) = dropped {
@@ -766,7 +797,9 @@ impl App {
     }
 
     fn proceed_restart(&mut self, action: RestartAction) {
-        if self.config.skip_restart_warning {
+        // A bare restart always asks: it is one stray menu click away, and the
+        // dismissed warning was about Apply and Disable.
+        if self.config.skip_restart_warning && action != RestartAction::Restart {
             self.restart(action);
         } else {
             self.modal = Some(Modal::ConfirmRestart { action, dont_show_again: false });
@@ -775,6 +808,9 @@ impl App {
 
     /// Write or delete the drop-in, then restart PipeWire in the background.
     fn restart(&mut self, action: RestartAction) {
+        if action == RestartAction::Restart {
+            return self.spawn_restart(action, false);
+        }
         let enable = action == RestartAction::Apply && self.wants_eq();
         let description = self.device.as_deref().and_then(|d| self.graph.sink(d)).map(|s| s.description.clone());
         let result = match (&self.device, enable) {
@@ -801,7 +837,10 @@ impl App {
             let _ = self.devices.save();
         }
         self.save_state();
+        self.spawn_restart(action, enable);
+    }
 
+    fn spawn_restart(&mut self, action: RestartAction, enable: bool) {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || tx.send(system::restart_pipewire()));
         self.restart_rx = Some(rx);
@@ -809,6 +848,21 @@ impl App {
         self.restart_at = Some(Instant::now());
         self.flash = None;
         self.want_default = enable;
+    }
+
+    /// Show `pipewire.conf.d` in the file manager, creating it if needed.
+    fn open_config_folder(&mut self, ctx: &egui::Context) {
+        let conf = store::pipewire_conf();
+        let Some(dir) = conf.parent().map(PathBuf::from) else { return };
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = system::open_folder(&dir) {
+                let _ = tx.send(format!("Could not open {}: {e}", store::display(&dir)));
+                ctx.request_repaint();
+            }
+        });
+        self.folder_rx = Some(rx);
     }
 
     fn save_state(&self) {
@@ -822,6 +876,8 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            logo::lockup(ui);
+            ui.separator();
             ui.label(RichText::new("Output").color(theme::TEXT_DIM));
             self.device_picker(ui);
             ui.label(RichText::new("Preset").color(theme::TEXT_DIM));
@@ -830,21 +886,10 @@ impl App {
             self.preset_actions(ui);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Right to left: the menu sits in the corner, Apply beside it.
+                self.main_menu(ui);
+
                 let busy = self.restart_rx.is_some();
-
-                let disable_label = if matches!(self.restarting, Some((RestartAction::Disable, _))) {
-                    "Restarting…"
-                } else {
-                    "Disable EQ"
-                };
-                let disable = ui
-                    .add_enabled(!busy, Button::new(disable_label))
-                    .on_hover_ui(|ui| Self::restart_tip(ui, RestartAction::Disable))
-                    .on_disabled_hover_ui(|ui| Self::restart_tip(ui, RestartAction::Disable));
-                if disable.clicked() {
-                    self.request_restart(RestartAction::Disable);
-                }
-
                 let apply_label = if matches!(self.restarting, Some((RestartAction::Apply, _))) {
                     "Restarting…"
                 } else {
@@ -858,21 +903,66 @@ impl App {
                 if apply.clicked() {
                     self.request_restart(RestartAction::Apply);
                 }
-
-                self.crossfeed_menu(ui);
             });
         });
     }
 
-    /// What Apply / Disable will do to the system: the file it writes or
-    /// deletes, then the services it restarts. Shown in the confirmation dialog.
+    /// Everything that is not part of the tuning loop.
+    fn main_menu(&mut self, ui: &mut Ui) {
+        // Painted: three crisp bars, matching the arrow beside Save.
+        let menu = ui.add(Button::new("").min_size(egui::vec2(28.0, 0.0))).on_hover_text("Menu");
+        let c = menu.rect.center();
+        for dy in [-4.0, 0.0, 4.0] {
+            ui.painter().hline(c.x - 6.0..=c.x + 6.0, c.y + dy, egui::Stroke::new(1.5, theme::TEXT));
+        }
+        if menu.clicked() {
+            self.config_exists = pwconf::exists();
+        }
+        let busy = self.restart_rx.is_some();
+        egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+            ui.set_min_width(210.0);
+            let disable = ui.add_enabled(!busy && self.config_exists, Button::new("Disable EQ"));
+            menu_tip(&disable, |ui| {
+                if self.config_exists {
+                    Self::restart_tip(ui, RestartAction::Disable);
+                } else {
+                    tip("Disable EQ", "", "No active config: Otis has not applied an EQ to PipeWire.")(ui);
+                }
+            });
+            if disable.clicked() {
+                self.request_restart(RestartAction::Disable);
+            }
+            let restart = ui.add_enabled(!busy, Button::new("Restart PipeWire…"));
+            menu_tip(&restart, |ui| Self::restart_tip(ui, RestartAction::Restart));
+            if restart.clicked() {
+                self.request_restart(RestartAction::Restart);
+            }
+            ui.separator();
+            let folder = ui.button("Open PipeWire Config Folder");
+            menu_tip(&folder, |ui| {
+                ui.label("Where Otis writes 99-otis-eq.conf.");
+            });
+            if folder.clicked() {
+                self.open_config_folder(ui.ctx());
+            }
+            ui.separator();
+            if ui.button("Preferences…").clicked() {
+                self.modal = Some(Modal::Preferences);
+            }
+        });
+    }
+
+    /// What an action will do to the system: the file it writes or deletes
+    /// (if any), then the services it restarts. Shown in the confirmation dialog.
     fn restart_plan(&self, ui: &mut Ui, action: RestartAction) {
         let writes = action == RestartAction::Apply && self.wants_eq();
         egui::Grid::new(("restart-plan", writes)).num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
             let mono = |text: String| RichText::new(text).monospace().size(11.5).color(theme::TEXT);
-            ui.label(RichText::new(if writes { "Writes" } else { "Deletes" }).color(theme::TEXT_DIM));
-            ui.label(mono(store::display(&store::pipewire_conf())));
-            ui.end_row();
+            if action != RestartAction::Restart {
+                ui.label(RichText::new(if writes { "Writes" } else { "Deletes" }).color(theme::TEXT_DIM));
+                ui.label(mono(store::display(&store::pipewire_conf())));
+                ui.end_row();
+            }
             ui.label(RichText::new("Restarts").color(theme::TEXT_DIM));
             if self.active_units.is_empty() {
                 ui.label(RichText::new("no PipeWire user services found").color(theme::WARN));
@@ -884,34 +974,53 @@ impl App {
         });
     }
 
-    /// Static tooltip for Apply / Disable: what the button does to the system.
+    /// Static tooltip for Apply / Disable / Restart: what the button does to the system.
     fn restart_tip(ui: &mut Ui, action: RestartAction) {
         ui.spacing_mut().item_spacing.y = 4.0;
         let (title, body, verb) = match action {
             RestartAction::Apply => (
                 "Apply to PipeWire",
                 "Turns the preset into a PipeWire config. PipeWire runs the EQ, so Otis can be closed.",
-                "Writes",
+                Some("Writes"),
             ),
             RestartAction::Disable => (
                 "Disable EQ",
                 "Removes the Otis config. Audio goes straight to your hardware; presets are kept.",
-                "Deletes",
+                Some("Deletes"),
+            ),
+            RestartAction::Restart => (
+                "Restart PipeWire",
+                "Restarts the audio services without changing any config. Useful after editing PipeWire files by hand.",
+                None,
             ),
         };
         ui.label(RichText::new(title).strong());
         ui.label(RichText::new(body).color(theme::TEXT_DIM));
         egui::Grid::new(("restart-tip", verb)).num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
             let mono = |text: &str| RichText::new(text).monospace().size(11.5).color(theme::TEXT);
-            ui.label(RichText::new(verb).color(theme::TEXT_DIM));
-            ui.label(mono("~/.config/pipewire/pipewire.conf.d/99-otis-eq.conf"));
-            ui.end_row();
+            if let Some(verb) = verb {
+                ui.label(RichText::new(verb).color(theme::TEXT_DIM));
+                ui.label(mono("~/.config/pipewire/pipewire.conf.d/99-otis-eq.conf"));
+                ui.end_row();
+            }
             ui.label(RichText::new("Restarts").color(theme::TEXT_DIM));
             ui.label(mono("pipewire, wireplumber, pipewire-pulse"));
             ui.end_row();
         });
-        ui.label(RichText::new("Applying or disabling Otis will restart audio services and interrupt playing audio. \
-                                For best results, stop or pause your media playback before applying or disabling the EQ.").size(11.0).color(theme::WARN));
+        ui.label(RichText::new(Self::restart_warning(action)).size(11.0).color(theme::WARN));
+    }
+
+    fn restart_warning(action: RestartAction) -> &'static str {
+        match action {
+            RestartAction::Restart => {
+                "Restarting audio services will interrupt playing audio. \
+                 For best results, stop or pause your media playback first."
+            }
+            _ => {
+                "Applying or disabling Otis will restart audio services and interrupt playing audio. \
+                 For best results, stop or pause your media playback before applying or disabling the EQ."
+            }
+        }
     }
 
     /// Save, with the less frequent Save As / Import tucked into a menu beside it.
@@ -1032,52 +1141,38 @@ impl App {
         }
     }
 
-    /// App-level preferences, rarely touched: a quiet gear in the footer.
-    fn settings_menu(&mut self, ui: &mut Ui) {
-        // Painted: the bundled fonts have no gear glyph.
-        let settings = ui.add(Self::footer_icon("")).on_hover_text("Settings");
-        let (c, ink) = (settings.rect.center(), egui::Stroke::new(1.6, theme::TEXT_DIM));
-        ui.painter().circle_stroke(c, 3.4, ink);
-        for tooth in 0..8 {
-            let dir = egui::Vec2::angled(tooth as f32 * std::f32::consts::FRAC_PI_4);
-            ui.painter().line_segment([c + dir * 4.2, c + dir * 6.2], egui::Stroke::new(2.0, theme::TEXT_DIM));
+    /// App-level preferences, rarely touched: the body of their dialog.
+    fn preferences(&mut self, ui: &mut Ui) {
+        let mut daemon = self.daemon_enabled;
+        let toggle = ui.checkbox(&mut daemon, "Run hot-swap daemon (otis.service)").on_hover_ui(tip(
+            "Hot-swap daemon",
+            "",
+            "Re-applies each output's preset when devices change. Does no audio processing.",
+        ));
+        if toggle.changed() {
+            match system::set_daemon_enabled(daemon) {
+                Ok(()) => self.daemon_enabled = daemon,
+                Err(e) => {
+                    let verb = if daemon { "enable" } else { "disable" };
+                    self.modal = Some(Modal::Error(format!("Could not {verb} the hot-swap daemon: {e}")));
+                }
+            }
         }
-        egui::Popup::menu(&settings)
-            .align(egui::RectAlign::TOP_END)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_min_width(260.0);
-                let mut daemon = self.daemon_enabled;
-                let toggle = ui.checkbox(&mut daemon, "Run hot-swap daemon (otis.service)").on_hover_ui(tip(
-                    "Hot-swap daemon",
-                    "",
-                    "Re-applies each output's preset when devices change. Does no audio processing.",
-                ));
-                if toggle.changed() {
-                    match system::set_daemon_enabled(daemon) {
-                        Ok(()) => self.daemon_enabled = daemon,
-                        Err(e) => {
-                            let verb = if daemon { "enable" } else { "disable" };
-                            self.modal = Some(Modal::Error(format!("Could not {verb} the hot-swap daemon: {e}")));
-                        }
-                    }
-                }
-                let tray = ui.checkbox(&mut self.config.tray, "Show tray icon while the daemon runs").on_hover_text("Switch presets from the system tray.");
-                if tray.changed() {
-                    let _ = self.config.save();
-                    system::reload_daemon();
-                }
-                ui.separator();
-                let reset_hint = "Bring back the confirmation before \"Apply to PipeWire\" and \"Disable EQ\".";
-                let reset = ui
-                    .add_enabled(self.config.skip_restart_warning, Button::new("Reset dismissed warnings"))
-                    .on_hover_text(reset_hint)
-                    .on_disabled_hover_text(reset_hint);
-                if reset.clicked() {
-                    self.config.skip_restart_warning = false;
-                    let _ = self.config.save();
-                }
-            });
+        let tray = ui.checkbox(&mut self.config.tray, "Show tray icon while the daemon runs").on_hover_text("Switch presets from the system tray.");
+        if tray.changed() {
+            let _ = self.config.save();
+            system::reload_daemon();
+        }
+        ui.separator();
+        let reset_hint = "Bring back the confirmation before \"Apply to PipeWire\" and \"Disable EQ\".";
+        let reset = ui
+            .add_enabled(self.config.skip_restart_warning, Button::new("Reset dismissed warnings"))
+            .on_hover_text(reset_hint)
+            .on_disabled_hover_text(reset_hint);
+        if reset.clicked() {
+            self.config.skip_restart_warning = false;
+            let _ = self.config.save();
+        }
     }
 
     /// A small status LED in a button's top-right corner.
@@ -1089,7 +1184,9 @@ impl App {
 
     fn crossfeed_menu(&mut self, ui: &mut Ui) {
         let cf = self.workspace.crossfeed;
-        let button = ui.button("Crossfeed").on_hover_ui(tip(
+        // As tall as the other footer controls, and wide enough to clear the LED.
+        let button = Button::new(RichText::new("Crossfeed").size(11.0)).min_size(egui::vec2(82.0, 20.0));
+        let button = ui.add(button).on_hover_ui(tip(
             "Crossfeed",
             "",
             "Blends each channel into the other, as speakers do, to ease hard panning. Cannot be previewed with the mono sine sweep.",
@@ -1097,7 +1194,10 @@ impl App {
         if cf.enabled {
             Self::paint_led(ui, button.rect, theme::LED_GREEN, theme::LED_GLOW);
         }
-        egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let popup = egui::Popup::menu(&button)
+            .align(egui::RectAlign::TOP_START)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        popup.show(|ui| {
             ui.set_min_width(510.0);
             let crossfeed = &mut self.workspace.crossfeed;
             ui.checkbox(&mut crossfeed.enabled, "Enable crossfeed").on_hover_text("Takes effect on \"Apply to PipeWire\".");
@@ -1546,17 +1646,21 @@ impl App {
         }
     }
 
-    // --- Footer: preamp, transient feedback, shortcut reference -----------------
+    // --- Footer: preamp, crossfeed, transient feedback, shortcut reference ------
 
     fn footer_bar(&mut self, ui: &mut Ui) {
+        // The default 24 px control height would override the 20 px min sizes.
+        ui.spacing_mut().interact_size.y = 20.0;
+        ui.spacing_mut().button_padding.y = 2.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             self.preamp_group(ui);
+            ui.separator();
+            self.crossfeed_menu(ui);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Right to left: the gear sits in the corner, help beside it.
-                self.settings_menu(ui);
-                let help = ui.add(Self::footer_icon("?")).on_hover_text("Keyboard shortcuts");
+                let help = Button::new(RichText::new("?").size(11.0).color(theme::TEXT_DIM)).min_size(egui::vec2(22.0, 20.0));
+                let help = ui.add(help).on_hover_text("Keyboard shortcuts");
                 egui::Popup::menu(&help)
                     .id(shortcuts_popup_id())
                     .align(egui::RectAlign::TOP_END)
@@ -1575,11 +1679,6 @@ impl App {
                 }
             });
         });
-    }
-
-    /// A small, low-contrast footer button for the rarely used popovers.
-    fn footer_icon(glyph: &str) -> Button<'_> {
-        Button::new(RichText::new(glyph).size(11.0).color(theme::TEXT_DIM)).min_size(egui::vec2(22.0, 20.0))
     }
 
     /// The keyboard reference, in a popover so it never crowds the footer.
@@ -1718,22 +1817,23 @@ impl App {
                         (RestartAction::Apply, true) => "Apply this EQ to PipeWire?",
                         (RestartAction::Apply, false) => "Remove the EQ from PipeWire?",
                         (RestartAction::Disable, _) => "Disable the EQ?",
+                        (RestartAction::Restart, _) => "Restart PipeWire?",
                     });
                     ui.label("Otis will:");
                     self.restart_plan(ui, *action);
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Applying or disabling Otis will restart audio services and interrupt playing audio. \
-                            For best results, stop or pause your media playback before applying or disabling the EQ.",
-                        )
-                        .color(theme::WARN),
-                    );
-                    ui.checkbox(dont_show_again, "Don't ask again")
-                        .on_hover_text("Re-enable with \"Reset dismissed warnings\" in Settings.");
+                    ui.label(RichText::new(Self::restart_warning(*action)).color(theme::WARN));
+                    if *action != RestartAction::Restart {
+                        ui.checkbox(dont_show_again, "Don't ask again")
+                            .on_hover_text("Re-enable with \"Reset dismissed warnings\" in Preferences.");
+                    }
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        let confirm = if writes { "Write Config & Restart" } else { "Delete Config & Restart" };
+                        let confirm = match action {
+                            RestartAction::Restart => "Restart",
+                            _ if writes => "Write Config & Restart",
+                            _ => "Delete Config & Restart",
+                        };
                         let confirm = Button::new(RichText::new(confirm).strong().color(theme::ON_ACCENT)).fill(theme::ACCENT);
                         if ui.add(confirm).clicked() {
                             if *dont_show_again {
@@ -1835,6 +1935,12 @@ impl App {
                         }
                         close |= ui.button("Cancel").clicked();
                     });
+                }
+                Modal::Preferences => {
+                    ui.heading("Preferences");
+                    self.preferences(ui);
+                    ui.add_space(2.0);
+                    close = ui.button("Close").clicked();
                 }
                 Modal::Error(message) => {
                     ui.heading("Something went wrong");
