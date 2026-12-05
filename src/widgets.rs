@@ -3,7 +3,7 @@
 use crate::{graph, theme};
 use eframe::egui::{
     self, Align, Button, Color32, ComboBox, CornerRadius, FontSelection, Frame, Layout, Margin, Painter, Pos2, Rect, Response,
-    RichText, Sense, Stroke, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+    RichText, Sense, Stroke, Ui, WidgetInfo, pos2, vec2,
 };
 use std::ops::RangeInclusive;
 
@@ -30,6 +30,16 @@ pub fn led(painter: &Painter, center: Pos2, on: bool, off: Color32) {
         painter.add(graph::halo(center, radius, radius + 2.5, glow));
     }
     painter.circle_filled(center, radius, if on { theme::LED_ON } else { off });
+}
+
+/// A short vertical hairline between groups in a row, `clear` points from
+/// its neighbours on both sides.
+pub fn divider(ui: &mut Ui, clear: f32) {
+    let pad = clear - ui.spacing().item_spacing.x;
+    ui.add_space(pad);
+    let (line, _) = ui.allocate_exact_size(vec2(1.0, 16.0), Sense::hover());
+    ui.painter().rect_filled(line, 0.0, theme::HAIRLINE);
+    ui.add_space(pad);
 }
 
 // --- Buttons ------------------------------------------------------------------
@@ -67,30 +77,6 @@ pub fn led_button(ui: &mut Ui, enabled: bool, on: bool, text: &str, size: egui::
     let left = center.x - (led_w + GAP + galley.size().x) / 2.0;
     led(ui.painter(), pos2(left + theme::LED_RADIUS, center.y), on, theme::RIM);
     ui.painter().galley(pos2(left + led_w + GAP, center.y - galley.size().y / 2.0), galley, color);
-    response
-}
-
-/// The one brushed-silver button in a dialog.
-pub fn primary(ui: &mut Ui, enabled: bool, text: &str) -> Response {
-    let font = FontSelection::Style(egui::TextStyle::Button).resolve(ui.style());
-    let color = if enabled { theme::ON_PRIMARY } else { theme::TEXT_DIM };
-    let galley = ui.painter().layout_no_wrap(text.into(), font, color);
-    let size = vec2(galley.size().x + 24.0, ui.spacing().interact_size.y);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, response) = ui.allocate_exact_size(size, sense);
-    response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled, text));
-    let fill = match (enabled, response.is_pointer_button_down_on(), response.hovered()) {
-        (false, ..) => theme::SURFACE_HOVER,
-        (_, true, _) => theme::PRIMARY_ACTIVE,
-        (_, _, true) => theme::PRIMARY_HOVER,
-        _ => theme::PRIMARY,
-    };
-    ui.painter().rect_filled(rect, theme::RADIUS, fill);
-    // The bundled fonts have no bold: strike the text twice, a hair apart.
-    let min = rect.center() - galley.size() / 2.0;
-    for dx in [-0.25, 0.25] {
-        ui.painter().galley(min + vec2(dx, 0.0), galley.clone(), color);
-    }
     response
 }
 
@@ -148,74 +134,118 @@ pub fn accent_bar(painter: &Painter, row: Rect, width: f32) {
 
 // --- Dialogs and popovers -------------------------------------------------------
 
-/// Every dialog is this wide, and made of a header, a body and an action strip.
-const DIALOG_W: f32 = 480.0;
+/// Every dialog is this wide: tighter lines read faster.
+const DIALOG_W: f32 = 420.0;
+const DIALOG_MARGIN: Margin = Margin { left: 24, right: 24, top: 22, bottom: 20 };
+/// What a dialog's contents have to work with.
+const DIALOG_INNER_W: f32 = DIALOG_W - 48.0;
 
-/// The surface a dialog's three parts sit on.
+/// The lifted surface a dialog sits on. No title bar: its buttons and Esc
+/// already dismiss it.
 pub fn dialog_frame() -> Frame {
     Frame::new()
-        .fill(theme::WINDOW_BG)
-        .stroke(Stroke::new(1.0, theme::RIM))
-        .corner_radius(theme::PANEL_RADIUS)
-        .shadow(egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(160) })
+        .fill(theme::DIALOG_BG)
+        .stroke(Stroke::new(1.0, theme::DIALOG_EDGE))
+        .corner_radius(theme::DIALOG_RADIUS)
+        .shadow(theme::DIALOG_SHADOW)
+        .inner_margin(DIALOG_MARGIN)
 }
 
-/// Title and close button, like a small title bar; true when closed.
-pub fn dialog_header(ui: &mut Ui, title: &str) -> bool {
-    const H: f32 = 34.0;
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(DIALOG_W, H), Sense::hover());
-    let (title_rect, close_rect) = rect.split_left_right_at_x(rect.right() - H);
-    let title_rect = title_rect.with_min_x(rect.left() + 16.0);
-    let mut title_ui = ui.new_child(UiBuilder::new().max_rect(title_rect).layout(Layout::left_to_right(Align::Center)));
-    title_ui.add(egui::Label::new(RichText::new(title).size(13.5)).truncate().selectable(false));
+/// Text struck twice, a hair apart: the bundled fonts have no semibold.
+fn paint_semibold(painter: &Painter, min: Pos2, galley: std::sync::Arc<egui::Galley>, color: Color32) {
+    for dx in [-0.25, 0.25] {
+        painter.galley(min + vec2(dx, 0.0), galley.clone(), color);
+    }
+}
 
-    let close = ui.interact(close_rect, ui.scope_id().with("dialog-close"), Sense::click());
-    close.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, "Close"));
-    let (fill, color) = match (close.is_pointer_button_down_on(), close.hovered()) {
-        (true, _) => (theme::CLOSE_ACTIVE, Color32::WHITE),
-        (_, true) => (theme::CLOSE_HOVER, Color32::WHITE),
-        _ => (Color32::TRANSPARENT, theme::TEXT_DIM),
-    };
-    let painter = ui.painter();
-    painter.rect_filled(close_rect, CornerRadius { ne: theme::RADIUS, ..CornerRadius::ZERO }, fill);
-    cross(painter, close_rect.center(), 4.0, Stroke::new(theme::GLYPH_W, color));
-    painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, theme::HAIRLINE));
-    close.clicked()
+/// The dialog's title, 8 px above its body.
+pub fn dialog_title(ui: &mut Ui, title: &str) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.set_width(DIALOG_INNER_W);
+    let galley = ui.painter().layout(title.into(), egui::FontId::proportional(15.5), theme::DIALOG_TITLE, DIALOG_INNER_W);
+    let (rect, _) = ui.allocate_exact_size(vec2(DIALOG_INNER_W, galley.size().y), Sense::hover());
+    paint_semibold(ui.painter(), rect.min, galley, theme::DIALOG_TITLE);
+    ui.add_space(8.0);
+}
+
+/// Body copy: 13 px, softer than white, 1.5 line height.
+pub fn body(text: impl Into<String>) -> RichText {
+    RichText::new(text).size(13.0).line_height(Some(19.5)).color(theme::DIALOG_TEXT)
+}
+
+/// A secondary note under the body.
+pub fn note(text: impl Into<String>) -> RichText {
+    RichText::new(text).size(12.0).line_height(Some(18.0)).color(theme::DIALOG_NOTE)
 }
 
 pub fn dialog_body<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    let margin = Margin::symmetric(16, 14);
-    Frame::new()
-        .inner_margin(margin)
-        .show(ui, |ui| {
-            ui.set_width(DIALOG_W - margin.sum().x);
-            ui.spacing_mut().item_spacing.y = 10.0;
-            contents(ui)
-        })
-        .inner
+    ui.scope(|ui| {
+        ui.set_width(DIALOG_INNER_W);
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.visuals_mut().override_text_color = Some(theme::DIALOG_TEXT);
+        contents(ui)
+    })
+    .inner
 }
 
-/// The recessed strip of buttons along the bottom, laid out right to left:
-/// add the main action first.
-pub fn dialog_actions<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    let margin = Margin::symmetric(12, 10);
-    let r = theme::RADIUS;
-    let strip = Frame::new()
-        .fill(theme::GRAPH_BG)
-        .corner_radius(CornerRadius { sw: r, se: r, ne: 0, nw: 0 })
-        .inner_margin(margin)
-        .show(ui, |ui| {
-            let size = vec2(DIALOG_W - margin.sum().x, ui.spacing().interact_size.y);
-            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-                ui.set_min_size(size);
-                contents(ui)
-            })
-            .inner
-        });
-    let rect = strip.response.rect;
-    ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, theme::HAIRLINE));
-    strip.inner
+/// The button row, 22 px under the body, laid out right to left: add the
+/// main action first. A destructive action goes in `left`, far from it.
+pub fn dialog_actions<R>(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.add_space(22.0);
+    let size = vec2(DIALOG_INNER_W, 32.0);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        ui.set_min_size(size);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let inner = right(ui);
+        ui.with_layout(Layout::left_to_right(Align::Center), left);
+        inner
+    })
+    .inner
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Action {
+    /// The one action a dialog leads with.
+    Primary,
+    /// Cancel, Close and other ways out.
+    Secondary,
+    /// Throws work away; kept apart from the rest.
+    Destructive,
+}
+
+/// A dialog button: 32 px tall, 14 px of padding, 13 px text.
+pub fn dialog_button(ui: &mut Ui, kind: Action, enabled: bool, text: &str) -> Response {
+    let font = egui::FontId::proportional(13.0);
+    let galley = ui.painter().layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 28.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled, text));
+    let (down, hover) = (enabled && response.is_pointer_button_down_on(), enabled && response.hovered());
+    let (fill, edge, color) = match kind {
+        Action::Primary if !enabled => (theme::SECONDARY, Color32::TRANSPARENT, theme::TEXT_DISABLED),
+        Action::Primary => (
+            if down { theme::PRIMARY_ACTIVE } else if hover { theme::PRIMARY_HOVER } else { theme::PRIMARY },
+            Color32::TRANSPARENT,
+            theme::ON_PRIMARY,
+        ),
+        Action::Secondary => (
+            if hover || down { theme::SECONDARY_HOVER } else { theme::SECONDARY },
+            theme::SECONDARY_EDGE,
+            if enabled { theme::SECONDARY_TEXT } else { theme::TEXT_DISABLED },
+        ),
+        Action::Destructive => (
+            if down { theme::DESTRUCTIVE_ACTIVE } else if hover { theme::DESTRUCTIVE_HOVER } else { Color32::TRANSPARENT },
+            Color32::TRANSPARENT,
+            if enabled { theme::DESTRUCTIVE } else { theme::TEXT_DISABLED },
+        ),
+    };
+    ui.painter().rect(rect, 6, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    let min = rect.center() - galley.size() / 2.0;
+    if kind == Action::Primary {
+        paint_semibold(ui.painter(), min, galley, color);
+    } else {
+        ui.painter().galley(min, galley, color);
+    }
+    response
 }
 
 /// A full-width recessed panel for read-only facts.

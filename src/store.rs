@@ -65,15 +65,17 @@ fn save_toml<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Config {
-    /// "Do not show again" on the audio-interruption warning.
+    /// "Don't ask again" on the audio-interruption warning before Apply and Disable.
     pub skip_restart_warning: bool,
+    /// The same, before a bare "Restart PipeWire…": dismissed on its own.
+    pub skip_pw_restart_warning: bool,
     /// Show the tray icon while the daemon runs.
     pub tray: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { skip_restart_warning: false, tray: true }
+        Config { skip_restart_warning: false, skip_pw_restart_warning: false, tray: true }
     }
 }
 

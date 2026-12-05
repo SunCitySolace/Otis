@@ -54,7 +54,7 @@ fn paint_value(ui: &Ui, right_center: egui::Pos2, text: &str, unit: &str, color:
 /// The number and muted unit of a field, `inset` from its right edge.
 fn paint_number(ui: &Ui, rect: Rect, inset: f32, text: &str, unit: &str) {
     let (color, unit_color) =
-        if ui.is_enabled() { (theme::TEXT, theme::TEXT_DIM) } else { (theme::TEXT_DISABLED, theme::TEXT_DISABLED) };
+        if theme::full_color(ui) { (theme::TEXT, theme::TEXT_DIM) } else { (theme::TEXT_DISABLED, theme::TEXT_DISABLED) };
     paint_value(ui, rect.right_center() - egui::vec2(inset, 0.0), text, unit, color, unit_color);
 }
 
@@ -833,12 +833,19 @@ impl App {
     }
 
     fn proceed_restart(&mut self, action: RestartAction) {
-        // A bare restart always asks: it is one stray menu click away, and the
-        // dismissed warning was about Apply and Disable.
-        if self.config.skip_restart_warning && action != RestartAction::Restart {
+        if *self.skip_warning(action) {
             self.restart(action);
         } else {
             self.modal = Some(Modal::ConfirmRestart { action, dont_show_again: false });
+        }
+    }
+
+    /// Whether `action` goes ahead without its confirmation. A bare restart
+    /// has its own flag: it is a different decision from Apply and Disable.
+    fn skip_warning(&mut self, action: RestartAction) -> &mut bool {
+        match action {
+            RestartAction::Restart => &mut self.config.skip_pw_restart_warning,
+            _ => &mut self.config.skip_restart_warning,
         }
     }
 
@@ -985,24 +992,24 @@ impl App {
     /// (if any), then the services it restarts. Shown in the confirmation dialog.
     fn restart_plan(&self, ui: &mut Ui, action: RestartAction) {
         let writes = action == RestartAction::Apply && self.wants_eq();
-        let grid = egui::Grid::new(("restart-plan", writes)).num_columns(2).spacing([12.0, 6.0]);
-        let rows = |ui: &mut Ui| {
+        // Each label above its value: a full path does not fit beside one.
+        widgets::well(ui, egui::Margin::symmetric(12, 10), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let label = |ui: &mut Ui, text: &str| ui.label(RichText::new(text).size(11.0).color(theme::TEXT_DIM));
             let mono = |text: String| RichText::new(text).monospace().size(11.5).color(theme::TEXT);
             if action != RestartAction::Restart {
-                ui.label(RichText::new(if writes { "Writes" } else { "Deletes" }).color(theme::TEXT_DIM));
+                label(ui, if writes { "Writes" } else { "Deletes" });
                 ui.label(mono(store::display(&store::pipewire_conf())));
-                ui.end_row();
+                ui.add_space(6.0);
             }
-            ui.label(RichText::new("Restarts").color(theme::TEXT_DIM));
+            label(ui, "Restarts");
             if self.active_units.is_empty() {
-                ui.label(RichText::new("no PipeWire user services found").color(theme::DANGER));
+                ui.label(RichText::new("no PipeWire user services found").size(11.5).color(theme::DANGER));
             } else {
                 let units: Vec<_> = self.active_units.iter().map(|u| u.trim_end_matches(".service")).collect();
                 ui.label(mono(units.join(", ")));
             }
-            ui.end_row();
-        };
-        widgets::well(ui, egui::Margin::symmetric(12, 10), |ui| grid.show(ui, rows));
+        });
     }
 
     /// Static tooltip for Apply / Disable / Restart: what the button does to the system.
@@ -1193,77 +1200,97 @@ impl App {
             system::reload_daemon();
         }
         ui.separator();
-        let reset_hint = "Bring back the confirmation before \"Apply to PipeWire\" and \"Disable EQ\".";
-        let can_reset = self.config.skip_restart_warning;
+        let reset_hint = "Bring back the confirmation before \"Apply to PipeWire\", \"Disable EQ\" and \"Restart PipeWire\".";
+        let can_reset = self.config.skip_restart_warning || self.config.skip_pw_restart_warning;
         let reset = widgets::raised(ui, can_reset, Button::new(widgets::label("Reset dismissed warnings", can_reset)))
             .on_hover_text(reset_hint)
             .on_disabled_hover_text(reset_hint);
         if reset.clicked() {
             self.config.skip_restart_warning = false;
+            self.config.skip_pw_restart_warning = false;
             let _ = self.config.save();
         }
     }
 
-    fn crossfeed_menu(&mut self, ui: &mut Ui) {
+    /// Crossfeed: the switch, then its feed level and reference, which are
+    /// disabled and faded as one while it is off, like the sweep rack.
+    fn crossfeed_group(&mut self, ui: &mut Ui) {
+        const CROSSFEED_TIP: &str =
+            "Blends each channel into the other, as speakers do, to ease hard panning. Takes effect on \"Apply to PipeWire\".";
         // As tall as the other footer controls.
         let size = egui::vec2(98.0, 24.0);
-        let button = widgets::led_button(ui, true, self.workspace.crossfeed.enabled, "Crossfeed", size).on_hover_ui(tip(
-            "Crossfeed",
-            "",
-            "Blends each channel into the other, as speakers do, to ease hard panning. Cannot be previewed with the mono sine sweep.",
-        ));
-        let popup = egui::Popup::menu(&button)
+        let crossfeed = &mut self.workspace.crossfeed;
+        let toggle =
+            widgets::led_button(ui, true, crossfeed.enabled, "Crossfeed", size).on_hover_ui(tip("Crossfeed", "", CROSSFEED_TIP));
+        if toggle.clicked() {
+            crossfeed.enabled = !crossfeed.enabled;
+        }
+        ui.scope(|ui| {
+            theme::fade_disabled(ui, theme::RACK_OFF_ALPHA);
+            ui.add_enabled_ui(crossfeed.enabled, |ui| {
+                const FEED_TIP: &str = "Higher is a stronger blend and a narrower image.";
+                // 160 px across a 12.0 dB span: ~1.3 px per 0.1 dB step; the
+                // field beside it takes exact values.
+                widgets::fader(ui, &mut crossfeed.feed_db, FEED_MIN..=FEED_MAX, 10.0, 160.0).on_hover_ui(tip("Feed", "", FEED_TIP));
+                num_field(ui, &mut crossfeed.feed_db, egui::vec2(76.0, 24.0), "dB", |n| format!("{n:.1}"), |d| {
+                    d.range(FEED_MIN..=FEED_MAX).speed(0.05).fixed_decimals(1)
+                })
+                .on_hover_ui(tip("Feed", "", FEED_TIP));
+                Self::crossfeed_info(ui, crossfeed.feed_db);
+            });
+        });
+    }
+
+    /// The "i" button: reference feed levels, the current one highlighted.
+    /// What crossfeed is lives in the Crossfeed button's tooltip.
+    fn crossfeed_info(ui: &mut Ui, feed_db: f64) {
+        let on = ui.is_enabled();
+        let button = Button::new(widgets::label("i", true)).min_size(egui::Vec2::splat(24.0));
+        let info = widgets::raised(ui, on, button).on_hover_text("Reference feed levels");
+        let popup = egui::Popup::menu(&info)
             .align(egui::RectAlign::TOP_START)
             .style(theme::popover)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         popup.show(|ui| {
-            // Feed label, 400 px of fader, and its readout.
             ui.set_width(524.0);
             ui.spacing_mut().item_spacing.y = 10.0;
-            let crossfeed = &mut self.workspace.crossfeed;
             ui.horizontal(|ui| {
-                ui.checkbox(&mut crossfeed.enabled, "Enable crossfeed").on_hover_text("Takes effect on \"Apply to PipeWire\".");
+                ui.label(RichText::new("Reference levels").strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new("700 Hz low-pass · 260 µs delay").size(11.0).color(theme::TEXT_DIM));
                 });
             });
-            ui.add_enabled_ui(crossfeed.enabled, |ui| {
-                if !ui.is_enabled() {
-                    ui.multiply_opacity(0.4);
-                }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Feed").color(theme::TEXT_DIM)).on_hover_text("Higher is a stronger blend and a narrower image.");
-                    // 400 px across a 12.0 dB span: ~3.3 px per 0.1 dB step.
-                    widgets::fader(ui, &mut crossfeed.feed_db, FEED_MIN..=FEED_MAX, 10.0, 400.0);
-                    num_field(ui, &mut crossfeed.feed_db, egui::vec2(76.0, 22.0), "dB", |n| format!("{n:.1}"), |d| {
-                        d.range(FEED_MIN..=FEED_MAX).speed(0.05).fixed_decimals(1)
-                    });
-                });
-            });
 
-            const REFERENCES: [(&str, &str); 5] = [
-                ("-15.0 dB", "Minimum — lightest blend; same lower limit as BS2B"),
-                ("-9.5 dB", "Jan Meier — subtle and airy, softens hard panning with minimal tonal shift"),
-                ("-6.0 dB", "Chu Moy — balanced speaker-like center image; natural all-rounder"),
-                ("-4.5 dB", "BS2B Default — distinct nearfield monitor feel; narrower, cohesive stage"),
-                ("-3.0 dB", "Maximum — heavy blend approaching mono; tames extreme 60s hard-panning"),
+            const REFERENCES: [(f64, &str); 5] = [
+                (-15.0, "Minimum — lightest blend; same lower limit as BS2B"),
+                (-9.5, "Jan Meier — subtle and airy, softens hard panning with minimal tonal shift"),
+                (-6.0, "Chu Moy — balanced speaker-like center image; natural all-rounder"),
+                (-4.5, "BS2B Default — distinct nearfield monitor feel; narrower, cohesive stage"),
+                (-3.0, "Maximum — heavy blend approaching mono; tames extreme 60s hard-panning"),
             ];
             // Painted rows, so the hairlines run the full width of the well.
             widgets::well(ui, egui::Margin::ZERO, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let mut row = |level: RichText, desc: &str, last: bool| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 25.0), Sense::hover());
-                    let layout = Layout::left_to_right(Align::Center);
-                    for (x, text) in [(10.0, level), (84.0, RichText::new(desc).size(11.0).color(theme::TEXT_MUTED))] {
-                        let cell = rect.with_min_x(rect.left() + x);
-                        ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(layout)).label(text);
+                let last = REFERENCES.len() - 1;
+                for (i, (level, desc)) in REFERENCES.into_iter().enumerate() {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
+                    let current = (feed_db - level).abs() < 0.05;
+                    if current {
+                        // Inset so the fill stays inside the well's rounded edge.
+                        ui.painter().rect_filled(rect.shrink(1.0), theme::RADIUS - 1, theme::ROW_SELECTED);
                     }
-                    if !last {
+                    let color = if current { theme::TEXT } else { theme::TEXT_MUTED };
+                    let cells = [
+                        (12.0, RichText::new(format!("{level:.1} dB")).monospace().size(12.0).color(color)),
+                        (92.0, RichText::new(desc).size(11.5).color(color)),
+                    ];
+                    for (x, text) in cells {
+                        let cell = rect.with_min_x(rect.left() + x);
+                        ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(Layout::left_to_right(Align::Center))).label(text);
+                    }
+                    if i != last {
                         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, theme::WELL_EDGE));
                     }
-                };
-                for (i, (level, desc)) in REFERENCES.into_iter().enumerate() {
-                    row(RichText::new(level).monospace().size(11.0), desc, i + 1 == REFERENCES.len());
                 }
             });
             ui.label(
@@ -1282,11 +1309,7 @@ impl App {
 
             // A hairline, 10 px clear on both sides, then the cursor: not part
             // of the rack, since it also places new bands.
-            let pad = 10.0 - ui.spacing().item_spacing.x;
-            ui.add_space(pad);
-            let (line, _) = ui.allocate_exact_size(egui::vec2(1.0, 16.0), Sense::hover());
-            ui.painter().rect_filled(line, 0.0, theme::HAIRLINE);
-            ui.add_space(pad);
+            widgets::divider(ui, 10.0);
             self.cursor_field(ui);
 
             // Right: growing the band list.
@@ -1638,8 +1661,8 @@ impl App {
         ui.painter().hline(ui.max_rect().x_range(), top, egui::Stroke::new(1.0, theme::HAIRLINE));
         ui.horizontal(|ui| {
             self.preamp_group(ui);
-            ui.add_space(8.0);
-            self.crossfeed_menu(ui);
+            widgets::divider(ui, 12.0);
+            self.crossfeed_group(ui);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let help = Button::new("?").min_size(egui::vec2(28.0, 0.0));
@@ -1785,15 +1808,14 @@ impl App {
     fn show_modal(&mut self, ctx: &egui::Context) {
         let Some(mut modal) = self.modal.take() else { return };
         let mut close = false;
-        let dialog = egui::Modal::new(egui::Id::unique("otis-modal"))
-            .frame(widgets::dialog_frame())
-            .backdrop_color(Color32::from_black_alpha(150));
-        let button = |ui: &mut Ui, text: &str| widgets::raised(ui, true, Button::new(text)).clicked();
-        let dim = |text: &str| RichText::new(text).color(theme::TEXT_DIM);
+        let dialog = egui::Modal::new(egui::Id::unique("otis-modal")).frame(widgets::dialog_frame()).backdrop_color(theme::SCRIM);
+        use widgets::Action::{Destructive, Primary, Secondary};
+        let button = |ui: &mut Ui, text: &str| widgets::dialog_button(ui, Secondary, true, text).clicked();
+        let none = |_: &mut Ui| {};
         let response = dialog.show(ctx, |ui| match &mut modal {
             Modal::ConfirmRestart { action, dont_show_again } => {
                 let writes = *action == RestartAction::Apply && self.wants_eq();
-                close |= widgets::dialog_header(
+                widgets::dialog_title(
                     ui,
                     match (*action, writes) {
                         (RestartAction::Apply, true) => "Apply this EQ to PipeWire?",
@@ -1803,22 +1825,20 @@ impl App {
                     },
                 );
                 widgets::dialog_body(ui, |ui| {
+                    ui.label(widgets::body(Self::restart_warning(*action)));
                     self.restart_plan(ui, *action);
-                    ui.label(Self::restart_warning(*action));
-                    if *action != RestartAction::Restart {
-                        ui.checkbox(dont_show_again, "Don't ask again")
-                            .on_hover_text("Re-enable with \"Reset dismissed warnings\" in Preferences.");
-                    }
+                    ui.checkbox(dont_show_again, widgets::body("Don't ask again"))
+                        .on_hover_text("Re-enable with \"Reset dismissed warnings\" in Preferences.");
                 });
-                widgets::dialog_actions(ui, |ui| {
+                widgets::dialog_actions(ui, none, |ui| {
                     let confirm = match action {
                         RestartAction::Restart => "Restart",
                         _ if writes => "Write Config & Restart",
                         _ => "Delete Config & Restart",
                     };
-                    if widgets::primary(ui, true, confirm).clicked() {
+                    if widgets::dialog_button(ui, Primary, true, confirm).clicked() {
                         if *dont_show_again {
-                            self.config.skip_restart_warning = true;
+                            *self.skip_warning(*action) = true;
                             let _ = self.config.save();
                         }
                         self.restart(*action);
@@ -1828,7 +1848,7 @@ impl App {
                 });
             }
             Modal::Unsaved(pending) => {
-                close |= widgets::dialog_header(ui, "Unsaved changes");
+                widgets::dialog_title(ui, "Unsaved changes");
                 let what = match &self.preset {
                     Some(name) => format!("Your edits to \"{name}\" have not been saved"),
                     None => "These bands have not been saved as a preset".to_string(),
@@ -1839,36 +1859,41 @@ impl App {
                 };
                 let save_label = if self.preset.is_some() { "Save" } else { "Save As…" };
                 widgets::dialog_body(ui, |ui| {
-                    ui.label(format!("{what}, and {why} Choose \"{save_label}\" to keep them or \"Discard\" to drop them."));
-                    ui.label(dim("Discarding cannot be undone. The EQ running in PipeWire is not affected either way."));
+                    ui.label(widgets::body(format!("{what}, and {why}")));
+                    ui.label(widgets::note("Discarding cannot be undone. The EQ running in PipeWire is not affected either way."));
                 });
-                widgets::dialog_actions(ui, |ui| {
-                    let save = widgets::primary(ui, true, save_label).clicked();
-                    let discard = button(ui, "Discard");
-                    close |= save || discard || button(ui, "Cancel");
-                    if save || discard {
-                        let Modal::Unsaved(pending) = std::mem::replace(&mut modal, Modal::Error(String::new())) else {
-                            unreachable!()
-                        };
-                        if save { self.save(Some(pending)) } else { self.switch(pending) }
-                    }
-                });
+                let mut discard = false;
+                let save = widgets::dialog_actions(
+                    ui,
+                    |ui| discard = widgets::dialog_button(ui, Destructive, true, "Discard").clicked(),
+                    |ui| {
+                        let save = widgets::dialog_button(ui, Primary, true, save_label).clicked();
+                        close |= button(ui, "Cancel");
+                        save
+                    },
+                );
+                if save || discard {
+                    close = true;
+                    let Modal::Unsaved(pending) = std::mem::replace(&mut modal, Modal::Error(String::new())) else {
+                        unreachable!()
+                    };
+                    if save { self.save(Some(pending)) } else { self.switch(pending) }
+                }
             }
             Modal::UnsavedApply => {
                 let name = self.preset.clone().unwrap_or_else(|| "this preset".into());
-                close |= widgets::dialog_header(ui, &format!("Save changes to \"{name}\" first?"));
+                widgets::dialog_title(ui, &format!("Save changes to \"{name}\" first?"));
                 widgets::dialog_body(ui, |ui| {
-                    ui.label(
+                    ui.label(widgets::body(
                         "\"Apply to PipeWire\" writes exactly what you see, saved or not. But Otis remembers this \
                          output by preset name, and the hot-swap daemon and tray reload the saved preset file.",
-                    );
-                    ui.label(dim(
-                        "With \"Apply Without Saving\", the next device reconnect or tray switch will quietly \
-                         revert to the saved version.",
+                    ));
+                    ui.label(widgets::note(
+                        "Without saving, the next device reconnect or tray switch will quietly revert to the saved version.",
                     ));
                 });
-                widgets::dialog_actions(ui, |ui| {
-                    if widgets::primary(ui, true, "Save & Apply").clicked() {
+                widgets::dialog_actions(ui, none, |ui| {
+                    if widgets::dialog_button(ui, Primary, true, "Save & Apply").clicked() {
                         close = true;
                         if self.save_as(&name) {
                             self.proceed_restart(RestartAction::Apply);
@@ -1883,28 +1908,33 @@ impl App {
             }
             Modal::SaveAs { name, then } => {
                 let applying = matches!(then, Some(Pending::Apply));
-                close |= widgets::dialog_header(ui, if applying { "Name this preset to apply it" } else { "Save preset as" });
+                widgets::dialog_title(ui, if applying { "Name this preset to apply it" } else { "Save preset as" });
                 let clean = widgets::dialog_body(ui, |ui| {
-                    ui.label(dim(if applying {
+                    ui.label(widgets::body(if applying {
                         "Every applied EQ belongs to a named preset, so Otis (and the hot-swap daemon) \
                          know which EQ this output uses."
                     } else {
                         "Saved as an Equalizer APO text file in ~/.config/otis/presets/, readable by other EQ tools."
                     }));
                     theme::wells(ui);
-                    let field = egui::TextEdit::singleline(name).hint_text("Preset name").desired_width(f32::INFINITY);
+                    let field = egui::TextEdit::singleline(name)
+                        .hint_text("Preset name")
+                        .desired_width(f32::INFINITY)
+                        .min_size(egui::vec2(0.0, 32.0))
+                        .align(egui::Align2::LEFT_CENTER)
+                        .text_color(theme::TEXT);
                     ui.add(field).request_focus();
                     let clean = store::sanitize_name(name);
                     if self.presets.contains(&clean) {
-                        ui.label(format!("A preset named \"{clean}\" already exists. Saving replaces it."));
+                        ui.label(widgets::note(format!("A preset named \"{clean}\" already exists. Saving replaces it.")));
                     }
                     clean
                 });
-                widgets::dialog_actions(ui, |ui| {
+                widgets::dialog_actions(ui, none, |ui| {
                     let valid = !clean.is_empty();
                     let enter = ui.input(|i| i.key_pressed(Key::Enter));
                     let label = if applying { "Save & Apply" } else { "Save" };
-                    let save = widgets::primary(ui, valid, label).clicked() || (enter && valid);
+                    let save = widgets::dialog_button(ui, Primary, valid, label).clicked() || (enter && valid);
                     if save && self.save_as(&clean) {
                         if let Some(pending) = then.take() {
                             self.switch(pending);
@@ -1915,14 +1945,14 @@ impl App {
                 });
             }
             Modal::Preferences => {
-                close |= widgets::dialog_header(ui, "Preferences");
+                widgets::dialog_title(ui, "Preferences");
                 widgets::dialog_body(ui, |ui| self.preferences(ui));
-                widgets::dialog_actions(ui, |ui| close |= button(ui, "Close"));
+                widgets::dialog_actions(ui, none, |ui| close |= button(ui, "Close"));
             }
             Modal::Error(message) => {
-                close |= widgets::dialog_header(ui, "Something went wrong");
-                widgets::dialog_body(ui, |ui| ui.label(message.as_str()));
-                widgets::dialog_actions(ui, |ui| close |= button(ui, "Close"));
+                widgets::dialog_title(ui, "Something went wrong");
+                widgets::dialog_body(ui, |ui| ui.label(widgets::body(message.as_str())));
+                widgets::dialog_actions(ui, none, |ui| close |= button(ui, "Close"));
             }
         });
         close |= response.should_close();

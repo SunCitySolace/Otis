@@ -49,11 +49,34 @@ pub const GLYPH_W: f32 = 1.25;
 /// Opacity of the sweep rack while the sweep is stopped.
 pub const RACK_OFF_ALPHA: f32 = 0.45;
 
-// --- Primary action in a dialog: brushed silver ----------------------------------------
-pub const PRIMARY: Color32 = Color32::from_gray(0xd4);
-pub const PRIMARY_HOVER: Color32 = Color32::from_gray(0xe2);
-pub const PRIMARY_ACTIVE: Color32 = Color32::from_gray(0xc4);
-pub const ON_PRIMARY: Color32 = Color32::from_gray(0x0c);
+// --- Dialogs and popovers: lifted a few shades above the chassis --------------------------
+pub const DIALOG_BG: Color32 = Color32::from_gray(0x1c);
+pub const DIALOG_EDGE: Color32 = Color32::from_gray(0x30);
+pub const DIALOG_RADIUS: u8 = 10;
+/// Behind a dialog: black at ~65%.
+pub const SCRIM: Color32 = Color32::from_black_alpha(166);
+/// A dialog's shadow: black at ~75%, 20 px down, 50 px blur.
+pub const DIALOG_SHADOW: egui::Shadow = egui::Shadow { offset: [0, 20], blur: 50, spread: 0, color: Color32::from_black_alpha(191) };
+pub const DIALOG_TITLE: Color32 = Color32::from_gray(0xf2);
+/// Body copy: not pure white.
+pub const DIALOG_TEXT: Color32 = Color32::from_gray(0xb0);
+pub const DIALOG_NOTE: Color32 = Color32::from_gray(0x75);
+
+// --- Dialog buttons -------------------------------------------------------------------
+/// Primary: near-white, the one action a dialog leads with.
+pub const PRIMARY: Color32 = Color32::from_gray(0xed);
+pub const PRIMARY_HOVER: Color32 = Color32::WHITE;
+pub const PRIMARY_ACTIVE: Color32 = Color32::from_gray(0xdc);
+pub const ON_PRIMARY: Color32 = Color32::from_gray(0x11);
+/// Secondary: Cancel, Close and other ways out.
+pub const SECONDARY: Color32 = Color32::from_gray(0x26);
+pub const SECONDARY_HOVER: Color32 = Color32::from_gray(0x2e);
+pub const SECONDARY_EDGE: Color32 = Color32::from_gray(0x38);
+pub const SECONDARY_TEXT: Color32 = Color32::from_gray(0xd4);
+/// Destructive: text only, a faint red wash on hover.
+pub const DESTRUCTIVE: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x52);
+pub const DESTRUCTIVE_HOVER: Color32 = Color32::from_rgba_premultiplied(27, 11, 10, 31);
+pub const DESTRUCTIVE_ACTIVE: Color32 = Color32::from_rgba_premultiplied(45, 18, 16, 51);
 
 // --- Controls -----------------------------------------------------------------------
 /// Status LEDs: hardware green, so they never read as the graph's white nodes.
@@ -202,6 +225,11 @@ pub fn menu(style: &mut egui::Style) {
 }
 
 /// Popovers that hold controls or reference text rather than menu items.
+/// They share the dialogs' lifted surface, but keep their tighter padding.
 pub fn popover(style: &mut egui::Style) {
     style.spacing.menu_margin = egui::Margin::same(14);
+    style.visuals.window_fill = DIALOG_BG;
+    style.visuals.window_stroke = Stroke::new(1.0, DIALOG_EDGE);
+    style.visuals.menu_corner_radius = CornerRadius::same(DIALOG_RADIUS);
+    style.visuals.popup_shadow = DIALOG_SHADOW;
 }
