@@ -124,14 +124,7 @@ pub fn exists() -> bool {
 }
 
 pub fn write(ws: &Workspace, target: &str) -> io::Result<()> {
-    let path = store::pipewire_conf();
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    // Write-then-rename so PipeWire can never read a half-written file.
-    let tmp = path.with_extension("conf.tmp");
-    fs::write(&tmp, render(ws, target))?;
-    fs::rename(tmp, path)
+    store::write_file(&store::pipewire_conf(), &render(ws, target))
 }
 
 pub fn delete() -> io::Result<()> {
@@ -186,6 +179,5 @@ mod tests {
         assert!(conf.contains("\"Delay (s)\" = 0.000260"));
         assert!(conf.contains("outputs = [ \"mixL:Out\" \"mixR:Out\" ]"));
         assert_eq!(conf.matches('{').count(), conf.matches('}').count());
-
     }
 }

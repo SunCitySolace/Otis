@@ -2,13 +2,14 @@
 
 use crate::dsp::{self, PreviewParams};
 use crate::graph::{self, format_hz};
-use crate::model::{Band, FEED_MAX, FEED_MIN, FREQ_MAX, FREQ_MIN, FilterType, MAX_BANDS, Q_MAX, Q_MIN, Workspace};
+use crate::model::{Band, FEED_MAX, FEED_MIN, FREQ_MAX, FREQ_MIN, FilterType, GAIN_LIMIT, MAX_BANDS, Q_MAX, Q_MIN, Workspace};
 use crate::pw::{self, Graph};
 use crate::pwconf::{self, SINK_NAME};
 use crate::store::{self, Config, Devices, State};
 use crate::chrome::{self, Chrome};
 use crate::{logo, preset, system, theme, widgets};
 use eframe::egui::{self, Align, Button, Color32, DragValue, Key, Layout, Rect, RichText, Sense, Ui};
+use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -266,7 +267,6 @@ struct App {
     config: Config,
     devices: Devices,
     presets: Vec<String>,
-    daemon_enabled: bool,
     active_units: Vec<String>,
     /// Whether the generated config is on disk. Cached so that no frame does
     /// I/O: refreshed after each restart and when the main menu opens.
@@ -293,8 +293,8 @@ struct App {
     committed: Workspace,
     last_seen: Workspace,
     last_change: Instant,
-    undo: Vec<Workspace>,
-    redo: Vec<Workspace>,
+    undo: VecDeque<Workspace>,
+    redo: VecDeque<Workspace>,
 
     modal: Option<Modal>,
     restart_rx: Option<Receiver<Result<(), String>>>,
@@ -308,7 +308,6 @@ struct App {
     /// Delivers an error if the file manager could not be opened.
     folder_rx: Option<Receiver<String>>,
     drop_focus: bool,
-    _lock: system::GuiLock,
 }
 
 impl App {
@@ -328,7 +327,6 @@ impl App {
             config: Config::load(),
             devices: Devices::load(),
             presets: store::list_presets(),
-            daemon_enabled: system::daemon_enabled(),
             active_units: system::active_units(),
             config_exists: pwconf::exists(),
             device: state.device,
@@ -346,8 +344,8 @@ impl App {
             committed: Workspace::default(),
             last_seen: Workspace::default(),
             last_change: Instant::now(),
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
             modal: None,
             restart_rx: None,
             restarting: None,
@@ -357,7 +355,6 @@ impl App {
             import_rx: None,
             folder_rx: None,
             drop_focus: false,
-            _lock: system::GuiLock::acquire(),
         };
         // Restore the last workspace on top of the preset it was based on,
         // so unsaved edits come back still marked as unsaved.
@@ -488,9 +485,9 @@ impl App {
 
     fn commit(&mut self) {
         if self.workspace != self.committed {
-            self.undo.push(std::mem::replace(&mut self.committed, self.workspace.clone()));
+            self.undo.push_back(std::mem::replace(&mut self.committed, self.workspace.clone()));
             if self.undo.len() > UNDO_STEPS {
-                self.undo.remove(0);
+                self.undo.pop_front();
             }
             self.redo.clear();
         }
@@ -499,8 +496,8 @@ impl App {
     fn step_history(&mut self, back: bool) {
         self.commit();
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        if let Some(workspace) = from.pop() {
-            to.push(std::mem::replace(&mut self.committed, workspace.clone()));
+        if let Some(workspace) = from.pop_back() {
+            to.push_back(std::mem::replace(&mut self.committed, workspace.clone()));
             self.last_seen = workspace.clone();
             self.workspace = workspace;
             self.selected = self.selected.filter(|&i| i < self.workspace.bands.len());
@@ -818,7 +815,7 @@ impl App {
 
     fn request_restart(&mut self, action: RestartAction) {
         // What is live always belongs to a named preset, so the device
-        // mapping (and with it the daemon) knows what this output uses.
+        // mapping knows what this output uses.
         if action == RestartAction::Apply && self.wants_eq() {
             if self.preset.is_none() {
                 self.modal = Some(Modal::SaveAs { name: String::new(), then: Some(Pending::Apply) });
@@ -873,7 +870,7 @@ impl App {
         if let Err(e) = result {
             return self.modal = Some(Modal::Error(e));
         }
-        // Remember what this device now uses; the daemon reads this mapping.
+        // Remember what this device now uses.
         if let Some(device) = &self.device {
             let preset = self.preset.clone().filter(|_| enable);
             self.devices.assign(device, description.as_deref().unwrap_or_default(), preset);
@@ -1038,7 +1035,7 @@ impl App {
             let mono = |text: &str| RichText::new(text).monospace().size(11.5).color(theme::TEXT);
             if let Some(verb) = verb {
                 ui.label(RichText::new(verb).color(theme::TEXT_DIM));
-                ui.label(mono("~/.config/pipewire/pipewire.conf.d/99-otis-eq.conf"));
+                ui.label(mono(&store::display(&store::pipewire_conf())));
                 ui.end_row();
             }
             ui.label(RichText::new("Restarts").color(theme::TEXT_DIM));
@@ -1178,37 +1175,24 @@ impl App {
     }
 
     /// App-level preferences, rarely touched: the body of their dialog.
+    /// Each "Don't ask again" in a confirmation unticks its box here.
     fn preferences(&mut self, ui: &mut Ui) {
-        let mut daemon = self.daemon_enabled;
-        let toggle = ui.checkbox(&mut daemon, "Run hot-swap daemon (otis.service)").on_hover_ui(tip(
-            "Hot-swap daemon",
-            "",
-            "Re-applies each output's preset when devices change. Does no audio processing.",
-        ));
-        if toggle.changed() {
-            match system::set_daemon_enabled(daemon) {
-                Ok(()) => self.daemon_enabled = daemon,
-                Err(e) => {
-                    let verb = if daemon { "enable" } else { "disable" };
-                    self.modal = Some(Modal::Error(format!("Could not {verb} the hot-swap daemon: {e}")));
-                }
+        ui.label(widgets::note("Applying, disabling and restarting all restart PipeWire, which briefly interrupts audio."));
+        let config = &mut self.config;
+        let confirmations = [
+            (&mut config.skip_restart_warning, "Confirm before applying or disabling the EQ", "Asks before \"Apply to PipeWire\" and \"Disable EQ\"."),
+            (&mut config.skip_pw_restart_warning, "Confirm before restarting PipeWire", "Asks before \"Restart PipeWire…\" in the menu."),
+        ];
+        let mut changed = false;
+        for (skip, label, hint) in confirmations {
+            let mut confirm = !*skip;
+            if ui.checkbox(&mut confirm, widgets::body(label)).on_hover_text(hint).changed() {
+                *skip = !confirm;
+                changed = true;
             }
         }
-        let tray = ui.checkbox(&mut self.config.tray, "Show tray icon while the daemon runs").on_hover_text("Switch presets from the system tray.");
-        if tray.changed() {
-            let _ = self.config.save();
-            system::reload_daemon();
-        }
-        ui.separator();
-        let reset_hint = "Bring back the confirmation before \"Apply to PipeWire\", \"Disable EQ\" and \"Restart PipeWire\".";
-        let can_reset = self.config.skip_restart_warning || self.config.skip_pw_restart_warning;
-        let reset = widgets::raised(ui, can_reset, Button::new(widgets::label("Reset dismissed warnings", can_reset)))
-            .on_hover_text(reset_hint)
-            .on_disabled_hover_text(reset_hint);
-        if reset.clicked() {
-            self.config.skip_restart_warning = false;
-            self.config.skip_pw_restart_warning = false;
-            let _ = self.config.save();
+        if changed && let Err(e) = config.save() {
+            self.modal = Some(Modal::Error(format!("Could not save preferences: {e}")));
         }
     }
 
@@ -1255,7 +1239,7 @@ impl App {
             ui.set_width(524.0);
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Reference levels").strong());
+                ui.label(RichText::new("Crossfeed reference levels").strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new("700 Hz low-pass · 260 µs delay").size(11.0).color(theme::TEXT_DIM));
                 });
@@ -1398,7 +1382,7 @@ impl App {
             paint_number(ui, rect, NUM_INSET_PX, &format_db(preamp), "dB");
             well.on_hover_text("Overall level, applied ahead of the EQ bands. Auto is recommended.");
         } else {
-            num_field(ui, &mut self.workspace.manual_preamp, size, "dB", format_db, |d| d.range(-30.0..=30.0).speed(0.1))
+            num_field(ui, &mut self.workspace.manual_preamp, size, "dB", format_db, |d| d.range(-GAIN_LIMIT..=GAIN_LIMIT).speed(0.1))
                 .on_hover_text("Overall level, applied ahead of the EQ bands. Auto is recommended.");
         }
         let mut auto = self.workspace.auto_preamp;
@@ -1596,9 +1580,9 @@ impl App {
                         if !has_gain {
                             c.multiply_opacity(0.4);
                         }
-                        let mut r = num_field(c, &mut band.gain, field(4), "dB", format_db, |d| d.range(-30.0..=30.0).speed(0.05));
+                        let mut r = num_field(c, &mut band.gain, field(4), "dB", format_db, |d| d.range(-GAIN_LIMIT..=GAIN_LIMIT).speed(0.05));
                         if has_gain {
-                            wheel_adjust(c, &mut r, &mut band.gain, Wheel::GAIN, -30.0..=30.0);
+                            wheel_adjust(c, &mut r, &mut band.gain, Wheel::GAIN, -GAIN_LIMIT..=GAIN_LIMIT);
                         }
                         r
                     })
@@ -1828,7 +1812,7 @@ impl App {
                     ui.label(widgets::body(Self::restart_warning(*action)));
                     self.restart_plan(ui, *action);
                     ui.checkbox(dont_show_again, widgets::body("Don't ask again"))
-                        .on_hover_text("Re-enable with \"Reset dismissed warnings\" in Preferences.");
+                        .on_hover_text("You can turn this confirmation back on in Preferences.");
                 });
                 widgets::dialog_actions(ui, none, |ui| {
                     let confirm = match action {
@@ -1886,10 +1870,10 @@ impl App {
                 widgets::dialog_body(ui, |ui| {
                     ui.label(widgets::body(
                         "\"Apply to PipeWire\" writes exactly what you see, saved or not. But Otis remembers this \
-                         output by preset name, and the hot-swap daemon and tray reload the saved preset file.",
+                         output by preset name, and loads the saved preset file when you switch back to it.",
                     ));
                     ui.label(widgets::note(
-                        "Without saving, the next device reconnect or tray switch will quietly revert to the saved version.",
+                        "Without saving, switching back to this output shows the saved version, not the one running in PipeWire.",
                     ));
                 });
                 widgets::dialog_actions(ui, none, |ui| {
@@ -1911,8 +1895,7 @@ impl App {
                 widgets::dialog_title(ui, if applying { "Name this preset to apply it" } else { "Save preset as" });
                 let clean = widgets::dialog_body(ui, |ui| {
                     ui.label(widgets::body(if applying {
-                        "Every applied EQ belongs to a named preset, so Otis (and the hot-swap daemon) \
-                         know which EQ this output uses."
+                        "Every applied EQ belongs to a named preset, so Otis knows which EQ this output uses."
                     } else {
                         "Saved as an Equalizer APO text file in ~/.config/otis/presets/, readable by other EQ tools."
                     }));

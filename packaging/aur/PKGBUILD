@@ -35,5 +35,4 @@ package() {
   install -Dm755 target/release/otis "$pkgdir/usr/bin/otis"
   install -Dm644 assets/otis.desktop "$pkgdir/usr/share/applications/otis.desktop"
   install -Dm644 assets/otis.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/otis.svg"
-  install -Dm644 assets/otis.service "$pkgdir/usr/lib/systemd/user/otis.service"
 }

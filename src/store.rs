@@ -30,11 +30,6 @@ pub fn pipewire_conf() -> PathBuf {
     config_home().join("pipewire/pipewire.conf.d/99-otis-eq.conf")
 }
 
-/// Lock held by the GUI so the daemon pauses automatic switching.
-pub fn lock_file() -> PathBuf {
-    xdg("XDG_RUNTIME_DIR", ".cache").join("otis.lock")
-}
-
 /// `path` with the home directory abbreviated, for tooltips.
 pub fn display(path: &Path) -> String {
     let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
@@ -44,15 +39,30 @@ pub fn display(path: &Path) -> String {
     }
 }
 
-fn write_file(path: &Path, text: &str) -> io::Result<()> {
+/// Write `text` to `path`, creating its directory. Write-then-rename, so a
+/// reader (or a crash) never sees a half-written file.
+pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(path, text)
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(tmp, path)
 }
 
+/// Load a TOML file, or the default if it is missing. A file that does not
+/// parse is set aside as `<name>.bak` first, so the next save cannot
+/// silently overwrite the user's settings.
 fn load_toml<T: DeserializeOwned + Default>(path: &Path) -> T {
-    fs::read_to_string(path).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default()
+    let Ok(text) = fs::read_to_string(path) else { return T::default() };
+    toml::from_str(&text).unwrap_or_else(|e| {
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(".bak");
+        eprintln!("otis: could not parse {}, moved it to {}: {e}", display(path), display(Path::new(&backup)));
+        let _ = fs::rename(path, &backup);
+        T::default()
+    })
 }
 
 fn save_toml<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
@@ -62,21 +72,13 @@ fn save_toml<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 
 // --- config.toml ------------------------------------------------------------
 
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
 #[serde(default)]
 pub struct Config {
     /// "Don't ask again" on the audio-interruption warning before Apply and Disable.
     pub skip_restart_warning: bool,
     /// The same, before a bare "Restart PipeWire…": dismissed on its own.
     pub skip_pw_restart_warning: bool,
-    /// Show the tray icon while the daemon runs.
-    pub tray: bool,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config { skip_restart_warning: false, skip_pw_restart_warning: false, tray: true }
-    }
 }
 
 impl Config {
@@ -211,5 +213,25 @@ impl State {
             preset::serialize(&self.workspace),
         );
         write_file(&otis_dir().join(name), &text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_atomically_and_sets_aside_unparsable_toml() {
+        let dir = env::temp_dir().join(format!("otis-store-test-{}", std::process::id()));
+        let path = dir.join("nested/config.toml");
+        write_file(&path, "skip_restart_warning = true\n").unwrap();
+        assert!(!dir.join("nested/config.toml.tmp").exists());
+        assert!(load_toml::<Config>(&path).skip_restart_warning);
+
+        fs::write(&path, "skip_restart_warning = maybe\n").unwrap();
+        assert!(load_toml::<Config>(&path) == Config::default());
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(dir.join("nested/config.toml.bak")).unwrap(), "skip_restart_warning = maybe\n");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

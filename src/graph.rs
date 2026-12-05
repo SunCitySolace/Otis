@@ -170,7 +170,8 @@ pub fn show(ui: &mut Ui, view: &View, state: &mut State) -> Option<Event> {
 
     let bands = &view.workspace.bands;
     let preamp = view.workspace.preamp_db();
-    let combined = |freq: f64| dsp::eq_db(bands, freq) + preamp;
+    let eq = dsp::Response::new(bands);
+    let combined = |freq: f64| eq.db_at(freq) + preamp;
 
     // Sample the response once per logical point, log-spaced in frequency.
     let steps = plot.width().ceil().max(1.0) as usize;
@@ -313,7 +314,8 @@ pub fn show(ui: &mut Ui, view: &View, state: &mut State) -> Option<Event> {
 
     // 5. The selected band's own curve, with a fainter flat fill to the baseline.
     if let Some(band) = view.selected.and_then(|i| bands.get(i)) {
-        let own_db: Vec<f64> = freqs.iter().map(|&f| dsp::band_db(band, f)).collect();
+        let own_coeffs = dsp::band_coeffs(band);
+        let own_db: Vec<f64> = freqs.iter().map(|&f| own_coeffs.db_at(f, dsp::PREVIEW_RATE)).collect();
         let own: Vec<Pos2> = freqs.iter().zip(&own_db).map(|(&f, &db)| pos2(x_of(f), y_of(preamp + db))).collect();
         clipped.add(area_mesh(&own, baseline, theme::BAND_FILL));
         // Stroke only where the band actually moves the response: elsewhere

@@ -48,8 +48,10 @@ impl Coeffs {
 
     /// Magnitude response in dB at `freq` for sample rate `rate`.
     pub fn db_at(&self, freq: f64, rate: f64) -> f64 {
-        let w = 2.0 * PI * freq / rate;
-        let (c1, c2) = (w.cos(), (2.0 * w).cos());
+        self.db_at_point(&Point::new(freq, rate))
+    }
+
+    fn db_at_point(&self, &Point { c1, c2 }: &Point) -> f64 {
         let num = self.b0 * self.b0 + self.b1 * self.b1 + self.b2 * self.b2
             + 2.0 * (self.b0 * self.b1 + self.b1 * self.b2) * c1
             + 2.0 * self.b0 * self.b2 * c2;
@@ -57,6 +59,19 @@ impl Coeffs {
             + 2.0 * (self.a1 + self.a1 * self.a2) * c1
             + 2.0 * self.a2 * c2;
         10.0 * (num / den).max(1e-20).log10()
+    }
+}
+
+/// The trigonometry of one frequency, shared by every filter evaluated there.
+struct Point {
+    c1: f64,
+    c2: f64,
+}
+
+impl Point {
+    fn new(freq: f64, rate: f64) -> Self {
+        let w = 2.0 * PI * freq / rate;
+        Point { c1: w.cos(), c2: (2.0 * w).cos() }
     }
 }
 
@@ -133,14 +148,20 @@ pub fn band_coeffs(band: &Band) -> Coeffs {
     coeffs(band.kind, band.freq, band.q, band.gain, PREVIEW_RATE)
 }
 
-/// Response of one band in dB, regardless of its enabled flag.
-pub fn band_db(band: &Band, freq: f64) -> f64 {
-    band_coeffs(band).db_at(freq, PREVIEW_RATE)
-}
+/// Combined response of all enabled bands (no preamp), with each band's
+/// coefficients computed once so it can be evaluated at many frequencies.
+pub struct Response(Vec<Coeffs>);
 
-/// Combined response of all enabled bands in dB (no preamp).
-pub fn eq_db(bands: &[Band], freq: f64) -> f64 {
-    bands.iter().filter(|b| b.enabled).map(|b| band_db(b, freq)).sum()
+impl Response {
+    pub fn new(bands: &[Band]) -> Self {
+        Response(bands.iter().filter(|b| b.enabled).map(band_coeffs).collect())
+    }
+
+    /// Combined response in dB at `freq`.
+    pub fn db_at(&self, freq: f64) -> f64 {
+        let point = Point::new(freq, PREVIEW_RATE);
+        self.0.iter().map(|c| c.db_at_point(&point)).sum()
+    }
 }
 
 /// Normalised crossfeed mixer gains `(direct, cross)`.
@@ -152,15 +173,26 @@ pub fn crossfeed_gains(feed_db: f64) -> (f64, f64) {
     (1.0 / (1.0 + feed), feed / (1.0 + feed))
 }
 
-/// Worst-case gain the crossfeed stage adds at `freq`, in dB (always <= 0).
-fn crossfeed_db(cf: &Crossfeed, freq: f64) -> f64 {
-    if !cf.enabled {
-        return 0.0;
+/// The crossfeed stage's mixer gains and low-pass, computed once.
+struct CrossfeedResponse {
+    direct: f64,
+    cross: f64,
+    lp: Coeffs,
+}
+
+impl CrossfeedResponse {
+    /// `None` while crossfeed is off.
+    fn new(cf: &Crossfeed) -> Option<Self> {
+        let (direct, cross) = crossfeed_gains(cf.feed_db);
+        let lp = coeffs(FilterType::LowPass, CROSSFEED_HZ, CROSSFEED_Q, 0.0, PREVIEW_RATE);
+        cf.enabled.then_some(CrossfeedResponse { direct, cross, lp })
     }
-    let (direct, cross) = crossfeed_gains(cf.feed_db);
-    let lp = coeffs(FilterType::LowPass, CROSSFEED_HZ, CROSSFEED_Q, 0.0, PREVIEW_RATE);
-    let lp_gain = db_to_lin(lp.db_at(freq, PREVIEW_RATE));
-    20.0 * (direct + cross * lp_gain).log10()
+
+    /// Worst-case gain the crossfeed stage adds at `freq`, in dB (always <= 0).
+    fn db_at(&self, freq: f64) -> f64 {
+        let lp_gain = db_to_lin(self.lp.db_at(freq, PREVIEW_RATE));
+        20.0 * (self.direct + self.cross * lp_gain).log10()
+    }
 }
 
 /// Preamp that keeps the true peak of the combined response (EQ plus the
@@ -171,9 +203,11 @@ pub fn auto_preamp(bands: &[Band], cf: &Crossfeed) -> f64 {
     let grid = (0..=POINTS).map(|i| (lo + (hi - lo) * i as f64 / POINTS as f64).exp());
     // Narrow peaks can sit between grid points, so probe band centres too.
     let centres = bands.iter().filter(|b| b.enabled).map(|b| b.freq);
+    let response = Response::new(bands);
+    let crossfeed = CrossfeedResponse::new(cf);
     let peak = grid
         .chain(centres)
-        .map(|f| eq_db(bands, f) + crossfeed_db(cf, f))
+        .map(|f| response.db_at(f) + crossfeed.as_ref().map_or(0.0, |x| x.db_at(f)))
         .fold(f64::MIN, f64::max);
     if peak <= 0.0 {
         0.0
@@ -229,12 +263,22 @@ pub struct Engine {
     /// Bypass crossfade, 1 = fully through the EQ.
     wet: f64,
     level: f64,
+    /// Linear `LEVEL_CAP_DB`, computed once rather than per sample.
+    cap: f64,
     state: [[f64; 2]; MAX_BANDS],
 }
 
 impl Default for Engine {
     fn default() -> Self {
-        Engine { phase: 0.0, freq: 1000.0, gate: 0.0, wet: 1.0, level: 0.0, state: [[0.0; 2]; MAX_BANDS] }
+        Engine {
+            phase: 0.0,
+            freq: 1000.0,
+            gate: 0.0,
+            wet: 1.0,
+            level: 0.0,
+            cap: db_to_lin(LEVEL_CAP_DB as f64),
+            state: [[0.0; 2]; MAX_BANDS],
+        }
     }
 }
 
@@ -273,14 +317,18 @@ impl Engine {
         let wet = x * p.preamp;
 
         let out = (dry * (1.0 - self.wet) + wet * self.wet) * self.level * self.gate;
-        let cap = db_to_lin(LEVEL_CAP_DB as f64);
-        out.clamp(-cap, cap) as f32
+        out.clamp(-self.cap, self.cap) as f32
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Response of one band in dB, regardless of its enabled flag.
+    fn band_db(band: &Band, freq: f64) -> f64 {
+        band_coeffs(band).db_at(freq, PREVIEW_RATE)
+    }
 
     fn band(kind: FilterType, freq: f64, gain: f64, q: f64) -> Band {
         Band { kind, freq, gain, q, ..Band::peak(freq) }
@@ -324,7 +372,8 @@ mod tests {
         let bands = [band(FilterType::Peak, 1000.0, 4.0, 1.0), band(FilterType::Peak, 1200.0, 4.0, 1.0)];
         let p = auto_preamp(&bands, &Crossfeed::default());
         assert!(p < -4.2 - 2.0, "overlapping boosts must sum: {p}");
-        let peak = (0..2000).map(|i| eq_db(&bands, 20.0 * 1.0035f64.powi(i))).fold(f64::MIN, f64::max);
+        let response = Response::new(&bands);
+        let peak = (0..2000).map(|i| response.db_at(20.0 * 1.0035f64.powi(i))).fold(f64::MIN, f64::max);
         assert!(peak + p <= -PREAMP_MARGIN_DB + 1e-9 && peak + p > -0.5);
         assert_eq!(auto_preamp(&[band(FilterType::Peak, 500.0, -5.0, 1.0)], &Crossfeed::default()), 0.0);
     }
@@ -334,9 +383,11 @@ mod tests {
         let cf = Crossfeed { enabled: true, ..Default::default() };
         let (d, c) = crossfeed_gains(cf.feed_db);
         assert!((d + c - 1.0).abs() < 1e-12);
+        let response = CrossfeedResponse::new(&cf).unwrap();
         for f in [10.0, 100.0, 700.0, 5000.0, 20000.0] {
-            assert!(crossfeed_db(&cf, f) <= 1e-9);
+            assert!(response.db_at(f) <= 1e-9);
         }
+        assert!(CrossfeedResponse::new(&Crossfeed::default()).is_none());
         // High-frequency boosts need less preamp once crossfeed attenuates them.
         let bands = [band(FilterType::Peak, 8000.0, 6.0, 1.0)];
         assert!(auto_preamp(&bands, &cf) > auto_preamp(&bands, &Crossfeed::default()));

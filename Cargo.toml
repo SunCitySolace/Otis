@@ -10,7 +10,6 @@ readme = "README.md"
 eframe = { version = "0.37", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 pipewire = { version = "0.10", features = ["v1_2_0"] }
 triple_buffer = "9"
-ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
@@ -28,7 +27,6 @@ assets = [
     ["target/release/otis", "usr/bin/", "755"],
     ["assets/otis.desktop", "usr/share/applications/", "644"],
     ["assets/otis.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
-    ["assets/otis.service", "usr/lib/systemd/user/", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -36,7 +34,6 @@ assets = [
     { source = "target/release/otis", dest = "/usr/bin/otis", mode = "755" },
     { source = "assets/otis.desktop", dest = "/usr/share/applications/otis.desktop", mode = "644" },
     { source = "assets/otis.svg", dest = "/usr/share/icons/hicolor/scalable/apps/otis.svg", mode = "644" },
-    { source = "assets/otis.service", dest = "/usr/lib/systemd/user/otis.service", mode = "644" },
 ]
 
 [package.metadata.generate-rpm.requires]

@@ -49,8 +49,6 @@ you chose, so headphone EQ never leaks onto your speakers.
   `b` to bypass
 - Presets are plain Equalizer APO text, so AutoEQ and Squiglink files import
   directly
-- Optional `otis --daemon` that rewrites the config when you switch output
-  devices (it never touches audio)
 
 ## Files
 

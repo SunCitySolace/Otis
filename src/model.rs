@@ -28,7 +28,6 @@ impl FilterType {
         FilterType::HighPass,
     ];
 
-    /// Equalizer APO token, also used as the short UI label.
     /// Spelled-out name for the UI.
     pub fn name(self) -> &'static str {
         match self {
