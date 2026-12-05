@@ -168,10 +168,7 @@ pub fn save_preset(name: &str, ws: &Workspace) -> io::Result<()> {
 pub fn unique_preset_name(stem: &str) -> String {
     let base = Some(sanitize_name(stem)).filter(|s| !s.is_empty()).unwrap_or_else(|| "Imported".into());
     let taken = list_presets();
-    (1..)
-        .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
-        .find(|candidate| !taken.contains(candidate))
-        .unwrap()
+    (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|candidate| !taken.contains(candidate)).unwrap()
 }
 
 // --- state.txt --------------------------------------------------------------
@@ -199,9 +196,8 @@ impl State {
 
     fn load_file(name: &str) -> Option<Self> {
         let text = fs::read_to_string(otis_dir().join(name)).ok()?;
-        let tagged = |tag: &str| {
-            text.lines().find_map(|l| l.strip_prefix(tag)).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
-        };
+        let tagged =
+            |tag: &str| text.lines().find_map(|l| l.strip_prefix(tag)).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         Some(State { device: tagged(STATE_DEVICE), preset: tagged(STATE_PRESET), workspace: preset::parse(&text) })
     }
 

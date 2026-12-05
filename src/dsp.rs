@@ -52,12 +52,12 @@ impl Coeffs {
     }
 
     fn db_at_point(&self, &Point { c1, c2 }: &Point) -> f64 {
-        let num = self.b0 * self.b0 + self.b1 * self.b1 + self.b2 * self.b2
+        let num = self.b0 * self.b0
+            + self.b1 * self.b1
+            + self.b2 * self.b2
             + 2.0 * (self.b0 * self.b1 + self.b1 * self.b2) * c1
             + 2.0 * self.b0 * self.b2 * c2;
-        let den = 1.0 + self.a1 * self.a1 + self.a2 * self.a2
-            + 2.0 * (self.a1 + self.a1 * self.a2) * c1
-            + 2.0 * self.a2 * c2;
+        let den = 1.0 + self.a1 * self.a1 + self.a2 * self.a2 + 2.0 * (self.a1 + self.a1 * self.a2) * c1 + 2.0 * self.a2 * c2;
         10.0 * (num / den).max(1e-20).log10()
     }
 }
@@ -205,15 +205,9 @@ pub fn auto_preamp(bands: &[Band], cf: &Crossfeed) -> f64 {
     let centres = bands.iter().filter(|b| b.enabled).map(|b| b.freq);
     let response = Response::new(bands);
     let crossfeed = CrossfeedResponse::new(cf);
-    let peak = grid
-        .chain(centres)
-        .map(|f| response.db_at(f) + crossfeed.as_ref().map_or(0.0, |x| x.db_at(f)))
-        .fold(f64::MIN, f64::max);
-    if peak <= 0.0 {
-        0.0
-    } else {
-        -((peak + PREAMP_MARGIN_DB) * 10.0).ceil() / 10.0
-    }
+    let peak =
+        grid.chain(centres).map(|f| response.db_at(f) + crossfeed.as_ref().map_or(0.0, |x| x.db_at(f))).fold(f64::MIN, f64::max);
+    if peak <= 0.0 { 0.0 } else { -((peak + PREAMP_MARGIN_DB) * 10.0).ceil() / 10.0 }
 }
 
 pub fn db_to_lin(db: f64) -> f64 {

@@ -192,7 +192,13 @@ fn window_button(ui: &Ui, rect: Rect, button: WindowButton, maximized: bool) -> 
             let back = Rect::from_min_size(c + vec2(-2.5, -4.5), vec2(7.0, 7.0));
             let front = back.translate(vec2(-2.0, 2.0));
             painter.rect_stroke(back, 0.0, stroke, StrokeKind::Inside);
-            painter.rect(front, 0.0, if fill == Color32::TRANSPARENT { theme::TITLE_BG } else { fill }, stroke, StrokeKind::Inside);
+            painter.rect(
+                front,
+                0.0,
+                if fill == Color32::TRANSPARENT { theme::TITLE_BG } else { fill },
+                stroke,
+                StrokeKind::Inside,
+            );
         }
         WindowButton::Maximize => {
             painter.rect_stroke(Rect::from_center_size(c, vec2(9.0, 9.0)), 0.0, stroke, StrokeKind::Inside);

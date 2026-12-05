@@ -1,7 +1,11 @@
 //! The brand lockup: the head mark, painted as vectors, and the wordmark.
 
 use crate::theme;
-use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, RichText, Sense, Stroke, Ui, epaint::{CubicBezierShape, PathShape}, pos2, vec2};
+use eframe::egui::{
+    self, Color32, FontFamily, FontId, Pos2, RichText, Sense, Stroke, Ui,
+    epaint::{CubicBezierShape, PathShape},
+    pos2, vec2,
+};
 
 /// The artwork's size, in the units of `assets/otis-head.svg`.
 const ART: egui::Vec2 = vec2(587.188, 512.0);
@@ -36,9 +40,8 @@ fn mark(ui: &mut Ui, height: f32, color: Color32) {
     let scale = height / ART.y;
     let (rect, _) = ui.allocate_exact_size(ART * scale, Sense::hover());
     let at = |x: f32, y: f32| rect.min + vec2(x, y) * scale;
-    let mirrored = |points: &[Pos2]| -> Vec<Pos2> {
-        points.iter().map(|p| pos2(rect.left() + rect.right() - p.x, p.y)).collect()
-    };
+    let mirrored =
+        |points: &[Pos2]| -> Vec<Pos2> { points.iter().map(|p| pos2(rect.left() + rect.right() - p.x, p.y)).collect() };
     // Appends a cubic curve from the last point.
     let curve = |points: &mut Vec<Pos2>, [x1, y1, x2, y2, x, y]: [f32; 6]| {
         let from = points[points.len() - 1];

@@ -3,6 +3,7 @@
 mod app;
 mod chrome;
 mod dsp;
+mod fields;
 mod graph;
 mod logo;
 mod model;
@@ -40,4 +41,3 @@ fn main() {
         std::process::exit(1);
     }
 }
-

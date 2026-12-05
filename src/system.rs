@@ -9,11 +9,8 @@ const CANDIDATE_UNITS: [&str; 4] =
     ["pipewire.service", "wireplumber.service", "pipewire-pulse.service", "pipewire-media-session.service"];
 
 fn systemctl(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .output()
-        .map_err(|e| format!("could not run systemctl: {e}"))?;
+    let output =
+        Command::new("systemctl").arg("--user").args(args).output().map_err(|e| format!("could not run systemctl: {e}"))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {

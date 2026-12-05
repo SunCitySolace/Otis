@@ -217,13 +217,20 @@ pub enum Action {
 pub fn dialog_button(ui: &mut Ui, kind: Action, enabled: bool, text: &str) -> Response {
     let font = egui::FontId::proportional(13.0);
     let galley = ui.painter().layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
-    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 28.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.size().x + 28.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
     response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled, text));
     let (down, hover) = (enabled && response.is_pointer_button_down_on(), enabled && response.hovered());
     let (fill, edge, color) = match kind {
         Action::Primary if !enabled => (theme::SECONDARY, Color32::TRANSPARENT, theme::TEXT_DISABLED),
         Action::Primary => (
-            if down { theme::PRIMARY_ACTIVE } else if hover { theme::PRIMARY_HOVER } else { theme::PRIMARY },
+            if down {
+                theme::PRIMARY_ACTIVE
+            } else if hover {
+                theme::PRIMARY_HOVER
+            } else {
+                theme::PRIMARY
+            },
             Color32::TRANSPARENT,
             theme::ON_PRIMARY,
         ),
@@ -233,7 +240,13 @@ pub fn dialog_button(ui: &mut Ui, kind: Action, enabled: bool, text: &str) -> Re
             if enabled { theme::SECONDARY_TEXT } else { theme::TEXT_DISABLED },
         ),
         Action::Destructive => (
-            if down { theme::DESTRUCTIVE_ACTIVE } else if hover { theme::DESTRUCTIVE_HOVER } else { Color32::TRANSPARENT },
+            if down {
+                theme::DESTRUCTIVE_ACTIVE
+            } else if hover {
+                theme::DESTRUCTIVE_HOVER
+            } else {
+                Color32::TRANSPARENT
+            },
             Color32::TRANSPARENT,
             if enabled { theme::DESTRUCTIVE } else { theme::TEXT_DISABLED },
         ),
@@ -295,4 +308,30 @@ pub fn fader(ui: &mut Ui, value: &mut f64, range: RangeInclusive<f64>, per_unit:
     let thumb = Rect::from_center_size(pos2(x, rect.center().y), THUMB);
     painter.rect_filled(thumb, 1.0, thumb_color);
     response
+}
+
+// --- Tooltips -----------------------------------------------------------------
+
+/// A tooltip: bold title, its shortcut key (if any), and one dim line.
+pub fn tip<'a>(title: &'a str, key: &'a str, body: &'a str) -> impl FnOnce(&mut Ui) + 'a {
+    move |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).strong());
+            if !key.is_empty() {
+                ui.label(RichText::new(key).monospace().size(11.0).color(theme::TEXT_DIM));
+            }
+        });
+        if !body.is_empty() {
+            ui.label(RichText::new(body).color(theme::TEXT_DIM));
+        }
+    }
+}
+
+/// A tooltip for a main menu item, enabled or not: beside the menu, so it
+/// never covers the neighbouring items.
+pub fn menu_tip(item: &egui::Response, contents: impl FnOnce(&mut Ui)) {
+    let mut tooltip = if item.enabled() { egui::Tooltip::for_enabled(item) } else { egui::Tooltip::for_disabled(item) };
+    tooltip.popup = tooltip.popup.align(egui::RectAlign::LEFT_START);
+    tooltip.gap(12.0).show(contents);
 }

@@ -184,8 +184,8 @@ pub fn show(ui: &mut Ui, view: &View, state: &mut State) -> Option<Event> {
     // ±12 dB by default, growing in 6 dB steps when the response is pushed further.
     // Low/high-pass skirts fall forever, so cuts only count as far as the
     // band gains and preamp can explain them.
-    let cut_budget = preamp.abs()
-        + bands.iter().filter(|b| b.enabled && b.kind.has_gain()).map(|b| (-b.gain).max(0.0)).sum::<f64>();
+    let cut_budget =
+        preamp.abs() + bands.iter().filter(|b| b.enabled && b.kind.has_gain()).map(|b| (-b.gain).max(0.0)).sum::<f64>();
     let highest = curve.iter().copied().fold(0.0, f64::max);
     let lowest = curve.iter().copied().fold(0.0, f64::min);
     let extent = MIN_RANGE_DB.max(highest).max((-lowest).min(cut_budget));
@@ -205,10 +205,8 @@ pub fn show(ui: &mut Ui, view: &View, state: &mut State) -> Option<Event> {
 
     // Node hit-testing comes first: hover drives the node brightening and
     // which x-axis badges show.
-    let centers: Vec<Pos2> = bands
-        .iter()
-        .map(|band| pos2(x_of(band.freq), y_of(combined(band.freq)).clamp(plot.top(), plot.bottom())))
-        .collect();
+    let centers: Vec<Pos2> =
+        bands.iter().map(|band| pos2(x_of(band.freq), y_of(combined(band.freq)).clamp(plot.top(), plot.bottom()))).collect();
     let nearest_node = |pos: Pos2| -> Option<usize> {
         centers
             .iter()
@@ -416,7 +414,9 @@ pub fn show(ui: &mut Ui, view: &View, state: &mut State) -> Option<Event> {
     if !response.is_pointer_button_down_on() {
         state.dragging = false;
     }
-    if state.dragging && let Some(pos) = response.interact_pointer_pos() {
+    if state.dragging
+        && let Some(pos) = response.interact_pointer_pos()
+    {
         event = Some(Event::MoveCursor(freq_at(pos.x)));
     }
     if state.dragging || hovering_cursor {

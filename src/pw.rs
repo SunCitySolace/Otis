@@ -80,7 +80,10 @@ impl Graph {
 
 enum Cmd {
     /// Desired preview stream: which hardware sink, and whether it runs.
-    Preview { target: Option<String>, on: bool },
+    Preview {
+        target: Option<String>,
+        on: bool,
+    },
     SetDefault(String),
 }
 
@@ -264,11 +267,7 @@ impl Session {
 }
 
 /// Run one connection until it is lost. `Err` means it never came up.
-fn session(
-    shared: &Arc<Shared>,
-    want: &Rc<RefCell<Want>>,
-    rx: &mut Option<pw::channel::Receiver<Cmd>>,
-) -> Result<(), pw::Error> {
+fn session(shared: &Arc<Shared>, want: &Rc<RefCell<Want>>, rx: &mut Option<pw::channel::Receiver<Cmd>>) -> Result<(), pw::Error> {
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(None)?;
@@ -337,8 +336,7 @@ fn session(
         .global({
             let (weak, registry) = (Rc::downgrade(&session), registry.downgrade());
             move |global| {
-                let (Some(session), Some(registry), Some(props)) = (weak.upgrade(), registry.upgrade(), global.props)
-                else {
+                let (Some(session), Some(registry), Some(props)) = (weak.upgrade(), registry.upgrade(), global.props) else {
                     return;
                 };
                 let mut s = session.borrow_mut();
@@ -439,10 +437,7 @@ fn session(
 
 /// Create the sweep stream, pinned to the hardware sink `target` so it
 /// bypasses the Otis EQ virtual sink (no double EQ while a config is live).
-fn create_preview(
-    core: &pw::core::CoreRc,
-    target: &str,
-) -> Result<(Preview, triple_buffer::Input<PreviewParams>), pw::Error> {
+fn create_preview(core: &pw::core::CoreRc, target: &str) -> Result<(Preview, triple_buffer::Input<PreviewParams>), pw::Error> {
     let (input, output) = triple_buffer::triple_buffer(&PreviewParams::default());
     let stream = pw::stream::StreamRc::new(
         core.clone(),
@@ -534,7 +529,10 @@ mod tests {
 
     #[test]
     fn parses_default_sink_metadata() {
-        assert_eq!(json_name(r#"{"name":"alsa_output.usb-dac.analog-stereo"}"#).as_deref(), Some("alsa_output.usb-dac.analog-stereo"));
+        assert_eq!(
+            json_name(r#"{"name":"alsa_output.usb-dac.analog-stereo"}"#).as_deref(),
+            Some("alsa_output.usb-dac.analog-stereo")
+        );
         assert_eq!(json_name(r#"{ "name": "otis_eq" }"#).as_deref(), Some("otis_eq"));
         assert_eq!(json_name("{}"), None);
     }

@@ -20,13 +20,8 @@ pub enum FilterType {
 }
 
 impl FilterType {
-    pub const ALL: [FilterType; 5] = [
-        FilterType::Peak,
-        FilterType::LowShelf,
-        FilterType::HighShelf,
-        FilterType::LowPass,
-        FilterType::HighPass,
-    ];
+    pub const ALL: [FilterType; 5] =
+        [FilterType::Peak, FilterType::LowShelf, FilterType::HighShelf, FilterType::LowPass, FilterType::HighPass];
 
     /// Spelled-out name for the UI.
     pub fn name(self) -> &'static str {
@@ -100,14 +95,7 @@ pub struct Band {
 
 impl Band {
     pub fn peak(freq: f64) -> Self {
-        Band {
-            enabled: true,
-            kind: FilterType::Peak,
-            freq,
-            gain: 0.0,
-            q: 1.41,
-            scope: ChannelScope::Stereo,
-        }
+        Band { enabled: true, kind: FilterType::Peak, freq, gain: 0.0, q: 1.41, scope: ChannelScope::Stereo }
     }
 
     /// Clamp to legal ranges and round to the precision the preset format
@@ -132,10 +120,7 @@ pub struct Crossfeed {
 
 impl Default for Crossfeed {
     fn default() -> Self {
-        Crossfeed {
-            enabled: false,
-            feed_db: -6.0,
-        }
+        Crossfeed { enabled: false, feed_db: -6.0 }
     }
 }
 
@@ -151,23 +136,14 @@ pub struct Workspace {
 
 impl Default for Workspace {
     fn default() -> Self {
-        Workspace {
-            bands: Vec::new(),
-            auto_preamp: true,
-            manual_preamp: 0.0,
-            crossfeed: Crossfeed::default(),
-        }
+        Workspace { bands: Vec::new(), auto_preamp: true, manual_preamp: 0.0, crossfeed: Crossfeed::default() }
     }
 }
 
 impl Workspace {
     /// Effective preamp in dB.
     pub fn preamp_db(&self) -> f64 {
-        if self.auto_preamp {
-            crate::dsp::auto_preamp(&self.bands, &self.crossfeed)
-        } else {
-            self.manual_preamp
-        }
+        if self.auto_preamp { crate::dsp::auto_preamp(&self.bands, &self.crossfeed) } else { self.manual_preamp }
     }
 
     pub fn normalize(&mut self) {

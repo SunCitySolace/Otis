@@ -56,7 +56,8 @@ pub const DIALOG_RADIUS: u8 = 10;
 /// Behind a dialog: black at ~65%.
 pub const SCRIM: Color32 = Color32::from_black_alpha(166);
 /// A dialog's shadow: black at ~75%, 20 px down, 50 px blur.
-pub const DIALOG_SHADOW: egui::Shadow = egui::Shadow { offset: [0, 20], blur: 50, spread: 0, color: Color32::from_black_alpha(191) };
+pub const DIALOG_SHADOW: egui::Shadow =
+    egui::Shadow { offset: [0, 20], blur: 50, spread: 0, color: Color32::from_black_alpha(191) };
 pub const DIALOG_TITLE: Color32 = Color32::from_gray(0xf2);
 /// Body copy: not pure white.
 pub const DIALOG_TEXT: Color32 = Color32::from_gray(0xb0);
