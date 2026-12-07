@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Otis
+GenericName=Parametric Equalizer
+Comment=Parametric EQ and by-ear headphone tuner for PipeWire
+Exec=otis
+Icon=otis
+Terminal=false
+SingleMainWindow=true
+Categories=AudioVideo;Audio;
+Keywords=equalizer;eq;headphones;pipewire;autoeq;crossfeed;
+StartupWMClass=otis
