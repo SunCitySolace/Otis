@@ -1,0 +1,48 @@
+# Maintainer: David <255662504+SunCitySolace@users.noreply.github.com>
+pkgname=otis
+pkgver=0.9.4
+pkgrel=1
+pkgdesc="Parametric EQ and by-ear headphone tuner for PipeWire"
+arch=('x86_64' 'aarch64')
+url="https://github.com/SunCitySolace/Otis"
+license=('GPL-3.0-or-later' 'OFL-1.1')
+depends=('pipewire>=1:1.4' 'libpipewire' 'pipewire-session-manager' 'systemd' 'gcc-libs' 'glibc')
+optdepends=('xdg-desktop-portal: file dialogs for preset import and export'
+            'xdg-utils: open the presets folder')
+makedepends=('cargo' 'clang' 'pkgconf')
+# GitHub names the archive's top directory after the repository, not the package.
+_srcdir="Otis-$pkgver"
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+# Replace with the real checksum once the tag is pushed: updpkgsums
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$_srcdir"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_srcdir"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # Keeps build paths out of panic messages (makepkg warns "reference to $srcdir").
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/"
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$_srcdir"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$_srcdir"
+  install -Dm755 target/release/otis "$pkgdir/usr/bin/otis"
+  install -Dm644 assets/otis.desktop "$pkgdir/usr/share/applications/otis.desktop"
+  install -Dm644 assets/otis.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/otis.svg"
+  install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/$pkgname/"
+  install -Dm644 assets/otis-wordmark-OFL.txt "$pkgdir/usr/share/licenses/$pkgname/otis-wordmark-OFL.txt"
+}

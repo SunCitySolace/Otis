@@ -1,0 +1,29 @@
+[package]
+name = "otis"
+version = "0.9.4"
+edition = "2024"
+rust-version = "1.95"
+description = "Parametric EQ and by-ear headphone tuner for PipeWire"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+repository = "https://github.com/SunCitySolace/Otis"
+homepage = "https://github.com/SunCitySolace/Otis"
+# Ships only as a native package (the AUR, packaging/aur); `cargo install` would miss the
+# desktop file and icon.
+publish = false
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+pipewire = { version = "0.10", features = ["v1_2_0"] }
+triple_buffer = "9"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[build-dependencies]
+# Rasterizes assets/otis.svg into the window icon; no fonts or bitmaps needed.
+resvg = { version = "0.50", default-features = false }
+
+[profile.release]
+lto = "thin"
+strip = true
